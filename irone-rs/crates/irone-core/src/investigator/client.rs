@@ -271,7 +271,7 @@ mod tests {
 
         let parsed: ClaudeAnalysisResponse = serde_json::from_str(json).unwrap();
         assert_eq!(parsed.verdict, "true_positive");
-        assert_eq!(parsed.confidence, 0.92);
+        assert!((parsed.confidence - 0.92).abs() < f64::EPSILON);
         assert_eq!(parsed.recommended_actions.len(), 1);
         assert_eq!(parsed.recommended_actions[0].priority, 1);
     }

@@ -1,3 +1,6 @@
+# DISABLED: AWS Security Lake doesn't natively ingest GCP audit logs.
+# This rule ships as a future-coverage target; re-enable once a custom
+# Security Lake source or separate GCP connector is wired up.
 id: detect-gcp-compute-enumeration
 name: GCP Compute Resource Enumeration
 description: >
@@ -7,6 +10,7 @@ description: >
   and other services in a short window indicates reconnaissance.
 author: irone contributors
 severity: medium
+enabled: false
 event_class: api_activity
 limit: 5000
 threshold: 50

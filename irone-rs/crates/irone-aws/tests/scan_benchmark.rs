@@ -6,7 +6,7 @@
 //! 2. Projected scan (only filter columns decoded)
 //! 3. Zero-materialization (count + small sample only)
 //!
-//! Run with: cargo test -p irone-aws --test scan_benchmark -- --nocapture
+//! Run with: `cargo test -p irone-aws --test scan_benchmark -- --nocapture`
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -164,6 +164,7 @@ fn to_parquet(schema: &Arc<Schema>, batch: &RecordBatch) -> Bytes {
 }
 
 #[test]
+#[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
 fn scan_path_benchmark() {
     let schema = build_ocsf_schema();
     let batch = build_ocsf_batch(&schema, ROW_COUNT);

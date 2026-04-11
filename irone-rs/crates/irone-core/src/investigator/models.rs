@@ -249,19 +249,19 @@ mod tests {
             RecommendedAction {
                 priority: 3,
                 action: "Third".into(),
-                rationale: "".into(),
+                rationale: String::new(),
                 automatable: false,
             },
             RecommendedAction {
                 priority: 1,
                 action: "First".into(),
-                rationale: "".into(),
+                rationale: String::new(),
                 automatable: true,
             },
             RecommendedAction {
                 priority: 2,
                 action: "Second".into(),
-                rationale: "".into(),
+                rationale: String::new(),
                 automatable: true,
             },
         ];

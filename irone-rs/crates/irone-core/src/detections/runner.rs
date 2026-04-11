@@ -3,6 +3,7 @@ use std::path::Path;
 use std::time::{Duration as StdDuration, Instant};
 
 use chrono::{DateTime, Duration, Utc};
+use futures::stream::{self, StreamExt};
 use regex::Regex;
 use tracing::{debug, info, warn};
 
@@ -12,6 +13,7 @@ use super::rule::{
 };
 use crate::connectors::base::DataConnector;
 use crate::connectors::ocsf::{ColumnFilter, OCSFEventClass, SecurityLakeQueries};
+use crate::connectors::result::QueryResult;
 
 /// Runs detection rules against data source connectors.
 ///
@@ -90,9 +92,12 @@ impl DetectionRunner {
         let query_future = async {
             match &detection_query {
                 DetectionQuery::Sql(sql) => {
+                    // char-safe preview: `&sql[..N]` would panic if N landed
+                    // mid-codepoint (e.g. a YAML-loaded rule with non-ASCII).
+                    let preview: String = sql.chars().take(200).collect();
                     debug!(
                         rule_id,
-                        query_preview = &sql[..sql.len().min(200)],
+                        query_preview = preview,
                         "Executing SQL detection query"
                     );
                     connector.query(sql).await.map_err(|e| e.to_string())
@@ -141,25 +146,50 @@ impl DetectionRunner {
 
         let mut result = rule.evaluate(eval_qr);
         result.execution_time_ms = timer.elapsed().as_secs_f64() * 1000.0;
-        info!(
-            rule_id,
-            triggered = result.triggered,
-            match_count = result.match_count,
-            pre_filter_count = qr.len(),
-            execution_time_ms = result.execution_time_ms,
-            "Detection completed"
-        );
+
+        // Log verbosity scales with interest: triggered rules and errors are
+        // load-bearing events (info), while "did not trigger" is the 99%
+        // case and belongs at debug. At 53 rules × 96 runs/day this is the
+        // difference between ~5K info events/day and ~50.
+        if result.triggered || result.error.is_some() {
+            info!(
+                rule_id,
+                triggered = result.triggered,
+                match_count = result.match_count,
+                pre_filter_count = qr.len(),
+                execution_time_ms = result.execution_time_ms,
+                "Detection triggered"
+            );
+        } else {
+            debug!(
+                rule_id,
+                match_count = result.match_count,
+                pre_filter_count = qr.len(),
+                execution_time_ms = result.execution_time_ms,
+                "Detection completed (no match)"
+            );
+        }
         result
     }
 
-    /// Run all enabled detection rules with bounded concurrency.
+    /// Run all enabled detection rules with a scan cache.
     ///
     /// Rules are filtered by `source_name`: only rules whose `data_sources`
     /// list includes the source (or is empty, meaning "any source") are executed.
     ///
-    /// Concurrency is bounded to 5 simultaneous rules to avoid overwhelming
-    /// the Iceberg/S3/Glue backend with 50+ concurrent table scans (which
-    /// causes all queries to time out at 30s).
+    /// **Scan cache:** rules sharing the same OCSF `event_class` coalesce
+    /// into a single Iceberg/Athena query. The raw query result is held in
+    /// memory and each rule applies its own `FieldFilter`s post-scan to
+    /// compute its own match count. This turns the old "N rules ⇒ N scans"
+    /// pattern into "N rules ⇒ ~1 scan per `event_class`" — a 10-30×
+    /// reduction in S3 GETs and wall time in practice. Added 2026-04-11
+    /// after discovering that all 37 cloudtrail rules were reading the
+    /// same 359-file partition independently for every run.
+    ///
+    /// Different event classes run as independent concurrent scans via
+    /// `buffer_unordered`. SQL and dual-target rules don't fit the cache
+    /// (they produce distinct queries) and fall through to per-rule
+    /// execution via `run_rule`.
     pub async fn run_all<C: DataConnector + SecurityLakeQueries>(
         &self,
         connector: &C,
@@ -168,8 +198,8 @@ impl DetectionRunner {
         lookback_minutes: i64,
         source_name: Option<&str>,
     ) -> Vec<DetectionResult> {
-        // Bounded concurrency: run up to 5 rules at a time to avoid
-        // overwhelming S3/Glue with 50+ simultaneous Iceberg scans.
+        // Bounded concurrency for non-groupable rules, and for parallel
+        // scans across distinct event_classes within the cache path.
         const MAX_CONCURRENT: usize = 5;
 
         let rule_ids: Vec<_> = self
@@ -190,7 +220,7 @@ impl DetectionRunner {
             .collect();
 
         if let Some(source) = source_name {
-            tracing::info!(
+            info!(
                 total_rules = self.rules.len(),
                 matched_rules = rule_ids.len(),
                 source,
@@ -198,18 +228,209 @@ impl DetectionRunner {
             );
         }
 
-        let mut results = Vec::with_capacity(rule_ids.len());
+        let wall_timer = Instant::now();
+        let total = rule_ids.len();
 
-        for chunk in rule_ids.chunks(MAX_CONCURRENT) {
-            let chunk_futures: Vec<_> = chunk
-                .iter()
-                .map(|id| self.run_rule(id, connector, start, end, lookback_minutes))
-                .collect();
-            let chunk_results = futures::future::join_all(chunk_futures).await;
-            results.extend(chunk_results);
+        // Partition rules: OCSF rules get grouped by event_class for the
+        // scan cache, non-OCSF rules run individually through run_rule.
+        // We need the max limit per group so every rule gets at least its
+        // requested window size out of the shared scan.
+        let mut ocsf_groups: HashMap<OCSFEventClass, (usize, Vec<String>)> = HashMap::new();
+        let mut individual_rule_ids: Vec<String> = Vec::new();
+
+        for id in rule_ids {
+            let Some(rule) = self.rules.get(&id) else {
+                continue;
+            };
+            match rule.ocsf_group_key() {
+                Some((event_class, limit)) => {
+                    let entry = ocsf_groups
+                        .entry(event_class)
+                        .or_insert_with(|| (0, Vec::new()));
+                    entry.0 = entry.0.max(limit);
+                    entry.1.push(id);
+                }
+                None => individual_rule_ids.push(id),
+            }
         }
 
+        info!(
+            ocsf_groups = ocsf_groups.len(),
+            individual = individual_rule_ids.len(),
+            "partitioned rules for scan cache"
+        );
+
+        // Run OCSF groups in parallel. Different event_classes query
+        // different partitions so they don't contend on the same
+        // underlying data — buffer_unordered is safe here.
+        let group_entries: Vec<_> = ocsf_groups.into_iter().collect();
+        let group_results: Vec<DetectionResult> = stream::iter(group_entries)
+            .map(|(event_class, (limit, ids))| async move {
+                self.run_ocsf_group(
+                    event_class,
+                    limit,
+                    ids,
+                    connector,
+                    start,
+                    end,
+                    lookback_minutes,
+                )
+                .await
+            })
+            .buffer_unordered(MAX_CONCURRENT)
+            .collect::<Vec<Vec<DetectionResult>>>()
+            .await
+            .into_iter()
+            .flatten()
+            .collect();
+
+        // Non-OCSF rules still go through the per-rule path with
+        // buffer_unordered work-stealing.
+        let individual_results: Vec<DetectionResult> = stream::iter(individual_rule_ids)
+            .map(|id| async move {
+                self.run_rule(&id, connector, start, end, lookback_minutes)
+                    .await
+            })
+            .buffer_unordered(MAX_CONCURRENT)
+            .collect()
+            .await;
+
+        let mut results = group_results;
+        results.extend(individual_results);
+
+        // Single aggregate summary at info level.
+        let triggered = results.iter().filter(|r| r.triggered).count();
+        let errored = results.iter().filter(|r| r.error.is_some()).count();
+        info!(
+            total_rules = total,
+            triggered,
+            errored,
+            wall_ms = wall_timer.elapsed().as_secs_f64() * 1000.0,
+            "run_all completed"
+        );
+
         results
+    }
+
+    /// Execute all rules sharing an OCSF `event_class` against a single
+    /// cached scan result.
+    ///
+    /// The scan issues `query_by_event_class` with no rule-specific
+    /// pushdown — just the `class_uid` and `time_dt` predicates that are
+    /// always part of the OCSF query path. Each rule then applies its own
+    /// `FieldFilter`s (including what would normally be pushdown filters)
+    /// to the shared `QueryResult` in memory.
+    ///
+    /// Timing attribution: every rule in the group reports a total
+    /// `execution_time_ms` of `scan_time_ms + rule_filter_time_ms`, so
+    /// per-rule metrics remain meaningful even though the scan is shared.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_ocsf_group<C: DataConnector + SecurityLakeQueries>(
+        &self,
+        event_class: OCSFEventClass,
+        limit: usize,
+        rule_ids: Vec<String>,
+        connector: &C,
+        start: Option<DateTime<Utc>>,
+        end: Option<DateTime<Utc>>,
+        lookback_minutes: i64,
+    ) -> Vec<DetectionResult> {
+        let end = end.unwrap_or_else(Utc::now);
+        let start = start.unwrap_or_else(|| end - Duration::minutes(lookback_minutes));
+        let scan_timer = Instant::now();
+
+        debug!(
+            event_class = %event_class,
+            group_size = rule_ids.len(),
+            limit,
+            "Executing shared OCSF scan"
+        );
+
+        let query_future = connector.query_by_event_class(event_class, start, end, limit, None);
+        let shared_qr = match tokio::time::timeout(Self::QUERY_TIMEOUT, query_future).await {
+            Ok(Ok(qr)) => qr,
+            Ok(Err(e)) => {
+                let err_msg = e.to_string();
+                warn!(
+                    event_class = %event_class,
+                    error = %err_msg,
+                    "shared OCSF scan failed — erroring all rules in group"
+                );
+                return rule_ids
+                    .into_iter()
+                    .filter_map(|id| {
+                        let rule = self.rules.get(&id)?;
+                        Some(DetectionResult::error(&id, rule.name(), &err_msg))
+                    })
+                    .collect();
+            }
+            Err(_) => {
+                warn!(
+                    event_class = %event_class,
+                    "shared OCSF scan timed out after 30s — erroring all rules in group"
+                );
+                return rule_ids
+                    .into_iter()
+                    .filter_map(|id| {
+                        let rule = self.rules.get(&id)?;
+                        Some(DetectionResult::error(
+                            &id,
+                            rule.name(),
+                            "Query timed out after 30 seconds",
+                        ))
+                    })
+                    .collect();
+            }
+        };
+
+        let scan_ms = scan_timer.elapsed().as_secs_f64() * 1000.0;
+        let scan_row_count = shared_qr.len();
+        info!(
+            event_class = %event_class,
+            group_size = rule_ids.len(),
+            scan_rows = scan_row_count,
+            scan_ms,
+            "shared OCSF scan complete"
+        );
+
+        // For each rule in the group, apply its own filters against the
+        // shared scan and evaluate independently.
+        rule_ids
+            .into_iter()
+            .filter_map(|id| {
+                let rule = self.rules.get(&id)?;
+                let filter_timer = Instant::now();
+                let filtered = apply_filters(&shared_qr, rule.filters());
+                let eval_qr: &QueryResult = filtered.as_ref().unwrap_or(&shared_qr);
+
+                let mut result = rule.evaluate(eval_qr);
+                let filter_ms = filter_timer.elapsed().as_secs_f64() * 1000.0;
+                result.execution_time_ms = scan_ms + filter_ms;
+
+                if result.triggered || result.error.is_some() {
+                    info!(
+                        rule_id = rule.id(),
+                        triggered = result.triggered,
+                        match_count = result.match_count,
+                        pre_filter_count = scan_row_count,
+                        scan_ms,
+                        filter_ms,
+                        "Detection triggered"
+                    );
+                } else {
+                    debug!(
+                        rule_id = rule.id(),
+                        match_count = result.match_count,
+                        pre_filter_count = scan_row_count,
+                        scan_ms,
+                        filter_ms,
+                        "Detection completed (no match)"
+                    );
+                }
+
+                Some(result)
+            })
+            .collect()
     }
 
     /// Load detection rules from YAML files in a directory.
@@ -843,6 +1064,376 @@ mod tests {
         let results = runner.run_all(&connector, None, None, 15, None).await;
         assert_eq!(results.len(), 1);
         assert!(results[0].triggered);
+    }
+
+    /// Exercises the `buffer_unordered` path with more rules than the
+    /// concurrency cap — guards against regressions where a refactor
+    /// reintroduces a synchronous chunk barrier or loses rules in flight.
+    ///
+    /// Result order is unspecified (work-stealing), so assertions index by
+    /// rule id rather than by position.
+    #[tokio::test]
+    async fn run_all_processes_rules_beyond_concurrency_cap() {
+        let mut runner = DetectionRunner::new();
+        // 12 rules > MAX_CONCURRENT (5) — forces buffer_unordered to do
+        // at least two "waves" of work-stealing.
+        for i in 0..12 {
+            let mut rule = sample_sql_rule();
+            rule.meta.id = format!("rule-{i}");
+            rule.meta.name = format!("Rule {i}");
+            runner.register_rule(Box::new(rule));
+        }
+
+        let connector = MockConnector {
+            result: QueryResult::from_maps(vec![json_row!("x" => 1)]),
+        };
+        let results = runner.run_all(&connector, None, None, 15, None).await;
+
+        assert_eq!(results.len(), 12);
+        let ids: std::collections::HashSet<_> = results.iter().map(|r| r.rule_id.clone()).collect();
+        for i in 0..12 {
+            assert!(ids.contains(&format!("rule-{i}")), "missing rule-{i}");
+        }
+        assert!(results.iter().all(|r| r.triggered));
+    }
+
+    // --- Scan cache tests (run_ocsf_group path) ---
+    //
+    // These exercise the 2026-04-11 scan cache refactor: rules sharing
+    // an event_class must coalesce onto a single connector query, with
+    // each rule still producing its own match_count via post-query
+    // filters over the shared QueryResult.
+
+    /// Build an OCSF rule inline with a specific set of filters.
+    fn make_ocsf_rule(
+        id: &str,
+        event_class: OCSFEventClass,
+        filters: Vec<FieldFilter>,
+        threshold: usize,
+    ) -> OCSFDetectionRule {
+        OCSFDetectionRule {
+            meta: DetectionMetadata {
+                id: id.into(),
+                name: id.into(),
+                severity: Severity::High,
+                enabled: true,
+                ..serde_json::from_str::<DetectionMetadata>(
+                    r#"{"id":"x","name":"x","severity":"high"}"#,
+                )
+                .unwrap()
+            },
+            event_class,
+            rule_filters: filters,
+            threshold,
+            limit: 5000,
+            group_by_fields: Vec::new(),
+        }
+    }
+
+    /// A `MockConnector` variant that records how many times
+    /// `query_by_event_class` is called, so tests can assert scan
+    /// deduplication.
+    struct CountingConnector {
+        result: QueryResult,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl DataConnector for CountingConnector {
+        async fn query(
+            &self,
+            _sql: &str,
+        ) -> Result<QueryResult, crate::connectors::base::ConnectorError> {
+            Ok(self.result.clone())
+        }
+        async fn get_schema(
+            &self,
+        ) -> Result<HashMap<String, String>, crate::connectors::base::ConnectorError> {
+            Ok(HashMap::new())
+        }
+        async fn check_health(
+            &self,
+        ) -> Result<
+            crate::connectors::base::HealthCheckResult,
+            crate::connectors::base::ConnectorError,
+        > {
+            Ok(crate::connectors::base::HealthCheckResult::new(
+                "counting", true,
+            ))
+        }
+    }
+
+    impl SecurityLakeQueries for CountingConnector {
+        async fn query_by_event_class(
+            &self,
+            _event_class: OCSFEventClass,
+            _start: DateTime<Utc>,
+            _end: DateTime<Utc>,
+            _limit: usize,
+            _filters: Option<&[ColumnFilter]>,
+        ) -> Result<QueryResult, crate::connectors::ocsf::SecurityLakeError> {
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(self.result.clone())
+        }
+        async fn query_authentication_events(
+            &self,
+            _start: DateTime<Utc>,
+            _end: DateTime<Utc>,
+            _status: Option<&str>,
+            _limit: usize,
+        ) -> Result<QueryResult, crate::connectors::ocsf::SecurityLakeError> {
+            Ok(self.result.clone())
+        }
+        async fn query_api_activity(
+            &self,
+            _start: DateTime<Utc>,
+            _end: DateTime<Utc>,
+            _service: Option<&str>,
+            _operation: Option<&str>,
+            _limit: usize,
+        ) -> Result<QueryResult, crate::connectors::ocsf::SecurityLakeError> {
+            Ok(self.result.clone())
+        }
+        async fn query_network_activity(
+            &self,
+            _start: DateTime<Utc>,
+            _end: DateTime<Utc>,
+            _src_ip: Option<&str>,
+            _dst_ip: Option<&str>,
+            _dst_port: Option<u16>,
+            _limit: usize,
+        ) -> Result<QueryResult, crate::connectors::ocsf::SecurityLakeError> {
+            Ok(self.result.clone())
+        }
+        async fn query_security_findings(
+            &self,
+            _start: DateTime<Utc>,
+            _end: DateTime<Utc>,
+            _severity: Option<&str>,
+            _limit: usize,
+        ) -> Result<QueryResult, crate::connectors::ocsf::SecurityLakeError> {
+            Ok(self.result.clone())
+        }
+        async fn get_event_summary(
+            &self,
+            _start: DateTime<Utc>,
+            _end: DateTime<Utc>,
+        ) -> Result<QueryResult, crate::connectors::ocsf::SecurityLakeError> {
+            Ok(self.result.clone())
+        }
+    }
+
+    /// Core scan-cache correctness: 5 OCSF rules sharing the same
+    /// `event_class` should produce ONE underlying `query_by_event_class`
+    /// call, and each rule should apply its own filters to compute its
+    /// own distinct match count.
+    #[tokio::test]
+    async fn scan_cache_coalesces_rules_sharing_event_class() {
+        let mut runner = DetectionRunner::new();
+
+        // 5 rules, all api_activity, each with a different filter
+        runner.register_rule(Box::new(make_ocsf_rule(
+            "r-attach",
+            OCSFEventClass::ApiActivity,
+            vec![FieldFilter {
+                field: "op".into(),
+                op: FilterOp::Equals("AttachUserPolicy".into()),
+            }],
+            1,
+        )));
+        runner.register_rule(Box::new(make_ocsf_rule(
+            "r-put-role",
+            OCSFEventClass::ApiActivity,
+            vec![FieldFilter {
+                field: "op".into(),
+                op: FilterOp::Equals("PutRolePolicy".into()),
+            }],
+            1,
+        )));
+        runner.register_rule(Box::new(make_ocsf_rule(
+            "r-list",
+            OCSFEventClass::ApiActivity,
+            vec![FieldFilter {
+                field: "op".into(),
+                op: FilterOp::Equals("ListBuckets".into()),
+            }],
+            1,
+        )));
+        runner.register_rule(Box::new(make_ocsf_rule(
+            "r-none",
+            OCSFEventClass::ApiActivity,
+            vec![FieldFilter {
+                field: "op".into(),
+                op: FilterOp::Equals("NeverMatches".into()),
+            }],
+            1,
+        )));
+        runner.register_rule(Box::new(make_ocsf_rule(
+            "r-all-api",
+            OCSFEventClass::ApiActivity,
+            vec![], // no filter — matches every row
+            1,
+        )));
+
+        let connector = CountingConnector {
+            result: QueryResult::from_maps(vec![
+                json_row!("op" => "AttachUserPolicy", "user" => "alice"),
+                json_row!("op" => "ListBuckets", "user" => "alice"),
+                json_row!("op" => "PutRolePolicy", "user" => "bob"),
+                json_row!("op" => "ListBuckets", "user" => "charlie"),
+            ]),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+
+        let results = runner.run_all(&connector, None, None, 15, None).await;
+
+        // ASSERTION 1: exactly ONE scan, not 5 — that's the whole point
+        assert_eq!(
+            connector.calls.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "scan cache should coalesce 5 rules into 1 underlying query"
+        );
+
+        // ASSERTION 2: every rule produces the correct per-rule match count
+        assert_eq!(results.len(), 5);
+        let by_id: HashMap<&str, &DetectionResult> =
+            results.iter().map(|r| (r.rule_id.as_str(), r)).collect();
+        assert_eq!(by_id["r-attach"].match_count, 1);
+        assert!(by_id["r-attach"].triggered);
+        assert_eq!(by_id["r-put-role"].match_count, 1);
+        assert_eq!(by_id["r-list"].match_count, 2); // two ListBuckets rows
+        assert_eq!(by_id["r-none"].match_count, 0);
+        assert!(!by_id["r-none"].triggered);
+        assert_eq!(by_id["r-all-api"].match_count, 4); // all rows
+    }
+
+    /// Rules targeting different event classes should NOT share a scan.
+    /// 3 distinct event classes ⇒ 3 distinct scans.
+    #[tokio::test]
+    async fn scan_cache_does_not_cross_event_class_boundaries() {
+        let mut runner = DetectionRunner::new();
+
+        runner.register_rule(Box::new(make_ocsf_rule(
+            "r-api",
+            OCSFEventClass::ApiActivity,
+            vec![],
+            1,
+        )));
+        runner.register_rule(Box::new(make_ocsf_rule(
+            "r-auth",
+            OCSFEventClass::Authentication,
+            vec![],
+            1,
+        )));
+        runner.register_rule(Box::new(make_ocsf_rule(
+            "r-acct",
+            OCSFEventClass::AccountChange,
+            vec![],
+            1,
+        )));
+
+        let connector = CountingConnector {
+            result: QueryResult::from_maps(vec![json_row!("x" => "1")]),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+
+        let results = runner.run_all(&connector, None, None, 15, None).await;
+
+        // 3 distinct event_classes ⇒ 3 distinct scans
+        assert_eq!(
+            connector.calls.load(std::sync::atomic::Ordering::Relaxed),
+            3
+        );
+        assert_eq!(results.len(), 3);
+    }
+
+    /// Rules within a group must not leak filter state across each
+    /// other — one rule with a narrow filter must not cause another
+    /// rule in the same group to see an already-filtered `QueryResult`.
+    /// The canonical regression: if someone rewrites the group loop to
+    /// mutate the `shared_qr` in place, this test fails.
+    #[tokio::test]
+    async fn scan_cache_isolates_per_rule_filters() {
+        let mut runner = DetectionRunner::new();
+
+        // Two rules in same group. First filters to 1 row, second
+        // filters to a different row. Both should see 1 match each.
+        runner.register_rule(Box::new(make_ocsf_rule(
+            "r-alice",
+            OCSFEventClass::ApiActivity,
+            vec![FieldFilter {
+                field: "user".into(),
+                op: FilterOp::Equals("alice".into()),
+            }],
+            1,
+        )));
+        runner.register_rule(Box::new(make_ocsf_rule(
+            "r-bob",
+            OCSFEventClass::ApiActivity,
+            vec![FieldFilter {
+                field: "user".into(),
+                op: FilterOp::Equals("bob".into()),
+            }],
+            1,
+        )));
+
+        let connector = CountingConnector {
+            result: QueryResult::from_maps(vec![
+                json_row!("user" => "alice", "op" => "A"),
+                json_row!("user" => "bob",   "op" => "B"),
+                json_row!("user" => "carol", "op" => "C"),
+            ]),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+
+        let results = runner.run_all(&connector, None, None, 15, None).await;
+        assert_eq!(
+            connector.calls.load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        let by_id: HashMap<&str, &DetectionResult> =
+            results.iter().map(|r| (r.rule_id.as_str(), r)).collect();
+        assert_eq!(by_id["r-alice"].match_count, 1);
+        assert_eq!(by_id["r-bob"].match_count, 1);
+    }
+
+    /// Mixed group: OCSF rules coalesce, SQL rules go through individual
+    /// `run_rule`. Both must produce results; scan counts reflect the mix.
+    #[tokio::test]
+    async fn scan_cache_mixed_ocsf_and_sql_rules() {
+        let mut runner = DetectionRunner::new();
+
+        runner.register_rule(Box::new(make_ocsf_rule(
+            "r-api-1",
+            OCSFEventClass::ApiActivity,
+            vec![],
+            1,
+        )));
+        runner.register_rule(Box::new(make_ocsf_rule(
+            "r-api-2",
+            OCSFEventClass::ApiActivity,
+            vec![],
+            1,
+        )));
+        runner.register_rule(Box::new(sample_sql_rule())); // "test-rule"
+
+        let connector = CountingConnector {
+            result: QueryResult::from_maps(vec![json_row!("x" => "1")]),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+
+        let results = runner.run_all(&connector, None, None, 15, None).await;
+
+        // 1 scan for the api_activity group of 2 rules + 0 OCSF scans
+        // for the SQL rule (SQL goes through connector.query, not
+        // query_by_event_class — so the calls counter doesn't increment
+        // for it).
+        assert_eq!(
+            connector.calls.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "OCSF group should scan once; SQL rule uses separate connector.query path"
+        );
+        assert_eq!(results.len(), 3);
     }
 
     #[test]

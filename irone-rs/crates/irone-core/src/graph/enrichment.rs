@@ -1886,7 +1886,10 @@ mod tests {
             super::collect_anomalies(&counts, "test", f64::NEG_INFINITY, &mut out);
 
             if let Some(score) = out.first() {
+                // usize range in this test is 1..=500, well within f64 exact-int range
+                #[allow(clippy::cast_precision_loss)]
                 let min = *counts.values().min().unwrap() as f64;
+                #[allow(clippy::cast_precision_loss)]
                 let max = *counts.values().max().unwrap() as f64;
                 prop_assert!(
                     score.median >= min && score.median <= max,

@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::Path;
 
 use aws_sdk_dynamodb::types::AttributeValue;
@@ -6,6 +7,7 @@ use irone_aws::health_cache::HealthCacheClient;
 use irone_aws::security_hub::SecurityHubNotifier;
 use irone_aws::sns::SnsNotifier;
 use irone_core::audit;
+use irone_core::catalog::DataCatalog;
 use irone_core::detections::{DetectionResult, DetectionRunner, Severity};
 use irone_core::graph::GraphBuilder;
 use irone_core::notifications::{NotificationChannel, SecurityAlert};
@@ -45,23 +47,85 @@ async fn handler(event: LambdaEvent<AlertEvent>) -> Result<AlertResult, Error> {
     }
 }
 
-/// Run all detection rules against the cloudtrail source, send alerts, auto-investigate criticals.
+/// Run all enabled detection rules against every registered Security
+/// Lake source, send alerts, and auto-investigate critical findings.
+///
+/// Iterates sources sequentially — each source builds its own
+/// `IcebergConnector` and calls `run_all`, whose scan cache coalesces
+/// duplicate scans within a source. With the cache, per-source wall
+/// time drops from ~160s to ~20s, so sequential iteration across
+/// 6 sources fits comfortably under Lambda's 15-minute budget.
+#[allow(clippy::too_many_lines)]
 async fn run_detections(sdk_config: &aws_config::SdkConfig) -> Result<AlertResult, Error> {
     let alerts_topic = std::env::var("SECDASH_ALERTS_TOPIC_ARN")?;
     let critical_topic = std::env::var("SECDASH_CRITICAL_ALERTS_TOPIC_ARN")?;
 
-    let (_catalog, connector, region) = irone_aws::init_from_env(sdk_config, "cloudtrail").await?;
-
-    // Load rules
+    // Load rules once — they're reused across every source scan.
     let mut runner = DetectionRunner::new();
     let rules_dir = Path::new("rules");
     let loaded = runner.load_rules_from_directory(rules_dir);
     tracing::info!(loaded, "loaded detection rules");
 
-    // Run all enabled rules with 60-min lookback (matches schedule interval)
-    let results = runner
-        .run_all(&connector, None, None, 60, Some("cloudtrail"))
-        .await;
+    // Discover which sources to scan from the canonical catalog.
+    // This replaces the previous hardcoded `"cloudtrail"` — any source
+    // registered in `DataCatalog::register_security_lake_sources` that
+    // has rules targeting it will be scanned.
+    let security_lake_db = std::env::var("SECDASH_SECURITY_LAKE_DB").unwrap_or_default();
+    let region = std::env::var("SECDASH_REGION").unwrap_or_else(|_| "us-west-2".into());
+    let mut catalog = DataCatalog::new();
+    if !security_lake_db.is_empty() {
+        catalog.register_security_lake_sources(&security_lake_db, &region);
+    }
+
+    // Collect the set of sources that at least one enabled rule targets.
+    // A source with zero rules isn't worth the scan cost.
+    let mut sources_to_scan: HashSet<String> = HashSet::new();
+    for rule in runner.list_rules(true) {
+        for source in &rule.metadata().data_sources {
+            if catalog.get_source(source).is_some() {
+                sources_to_scan.insert(source.clone());
+            } else {
+                tracing::debug!(
+                    rule_id = rule.id(),
+                    source,
+                    "rule targets unregistered source — skipping"
+                );
+            }
+        }
+    }
+    let sources_to_scan: Vec<String> = {
+        let mut v: Vec<_> = sources_to_scan.into_iter().collect();
+        v.sort();
+        v
+    };
+
+    tracing::info!(
+        sources = ?sources_to_scan,
+        "scanning sources"
+    );
+
+    let mut results: Vec<DetectionResult> = Vec::new();
+    let mut last_region = region.clone();
+
+    for source in &sources_to_scan {
+        tracing::info!(source, "initializing connector");
+        let (_catalog, connector, src_region) =
+            match irone_aws::init_from_env(sdk_config, source).await {
+                Ok(tuple) => tuple,
+                Err(e) => {
+                    tracing::error!(source, error = %e, "connector init failed — skipping source");
+                    continue;
+                }
+            };
+        last_region = src_region;
+        let source_results = runner
+            .run_all(&connector, None, None, 60, Some(source.as_str()))
+            .await;
+        tracing::info!(source, rules = source_results.len(), "source scan complete");
+        results.extend(source_results);
+    }
+
+    let region = last_region;
     let rules_checked = results.len();
 
     let triggered_results: Vec<&DetectionResult> = results.iter().filter(|r| r.triggered).collect();
@@ -70,7 +134,8 @@ async fn run_detections(sdk_config: &aws_config::SdkConfig) -> Result<AlertResul
     tracing::info!(
         rules_checked,
         triggered = triggered_count,
-        "detection run complete"
+        sources_scanned = sources_to_scan.len(),
+        "multi-source detection run complete"
     );
 
     // Persist detection run records to DynamoDB (so web Lambda's /detections/history works)

@@ -1165,9 +1165,10 @@ mod tests {
         let mut builder = GraphBuilder::new();
         let det = sample_detection();
 
-        let graph = builder
+        let _stats = builder
             .build_from_detection::<MockSL>(&det, None, 60, 500, false)
             .await;
+        let graph = builder.get_graph();
 
         // Should have: 1 finding + 1 principal (alice) + 2 IPs + 2 API ops = 6
         assert!(graph.node_count() >= 5, "got {} nodes", graph.node_count());
@@ -1207,9 +1208,10 @@ mod tests {
         let mut builder = GraphBuilder::new();
         let det = sample_detection();
 
-        let graph = builder
+        let _stats = builder
             .build_from_detection(&det, Some(&mock_sl), 60, 500, false)
             .await;
+        let graph = builder.get_graph();
 
         // Should have more nodes due to enrichment
         let ips = graph.get_nodes_by_type(&NodeType::IPAddress);
@@ -1225,9 +1227,10 @@ mod tests {
         let mut builder = GraphBuilder::new();
         let det = sample_detection();
 
-        let graph = builder
+        let _stats = builder
             .build_from_detection::<MockSL>(&det, None, 60, 500, true)
             .await;
+        let graph = builder.get_graph();
 
         let events = graph.get_nodes_by_type(&NodeType::Event);
         assert_eq!(events.len(), 2, "expected 2 event nodes");
@@ -1263,9 +1266,10 @@ mod tests {
         };
 
         let mut builder = GraphBuilder::new();
-        let graph = builder
+        let _stats = builder
             .build_from_detection::<MockSL>(&det, None, 0, 0, true)
             .await;
+        let graph = builder.get_graph();
 
         let events = graph.get_nodes_by_type(&NodeType::Event);
         assert_eq!(
@@ -1289,9 +1293,10 @@ mod tests {
     async fn finding_node_carries_mitre_tags() {
         let mut builder = GraphBuilder::new();
         let det = sample_detection();
-        let graph = builder
+        let _stats = builder
             .build_from_detection::<MockSL>(&det, None, 0, 0, false)
             .await;
+        let graph = builder.get_graph();
 
         let findings = graph.get_nodes_by_type(&NodeType::SecurityFinding);
         assert_eq!(findings.len(), 1);

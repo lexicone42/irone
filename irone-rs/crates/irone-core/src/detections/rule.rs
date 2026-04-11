@@ -322,6 +322,17 @@ pub trait DetectionRule: Send + Sync {
         None
     }
 
+    /// OCSF group key — `(event_class, limit)` — used by
+    /// `DetectionRunner::run_all` to coalesce duplicate scans across rules.
+    ///
+    /// Rules that return `Some` from this method will share a single
+    /// scan per `event_class` within a `run_all` invocation, instead of
+    /// each rule issuing its own Iceberg query. Returns `None` for SQL
+    /// and dual-target rules, which continue to execute individually.
+    fn ocsf_group_key(&self) -> Option<(OCSFEventClass, usize)> {
+        None
+    }
+
     /// Serialize rule metadata to a JSON map.
     fn to_dict(&self) -> serde_json::Map<String, Value> {
         serde_json::to_value(self.metadata())
@@ -526,6 +537,10 @@ impl DetectionRule for OCSFDetectionRule {
 
     fn event_class_name(&self) -> Option<&str> {
         Some(self.event_class.name())
+    }
+
+    fn ocsf_group_key(&self) -> Option<(OCSFEventClass, usize)> {
+        Some((self.event_class, self.limit))
     }
 
     fn build_query(&self, _start: DateTime<Utc>, _end: DateTime<Utc>) -> DetectionQuery {
@@ -1015,6 +1030,166 @@ threshold: 1
             } else {
                 prop_assert!(result.matches.is_empty());
             }
+        }
+    }
+
+    // --- Filter algebra properties ---
+    //
+    // The AND semantics of apply_filters should satisfy three invariants:
+    // commutativity (order doesn't matter), idempotence (applying twice
+    // equals applying once), and monotonicity (already covered above).
+    //
+    // These are algebraic laws of set intersection. Breaking any of them
+    // would signal a subtle regression in the filter evaluator — for
+    // example, a stateful filter that depends on iteration order, or an
+    // in-place mutation that makes the second application behave
+    // differently from the first.
+
+    /// A small generator for `FieldFilter`s over a controlled alphabet.
+    ///
+    /// Uses known field names and known values so that filters have a
+    /// non-trivial chance of matching generated rows — otherwise every
+    /// property degenerates to "empty set == empty set".
+    fn arbitrary_filter() -> impl proptest::strategy::Strategy<Value = FieldFilter> {
+        use proptest::prelude::*;
+        let field = prop_oneof![
+            Just("user".to_string()),
+            Just("op".to_string()),
+            Just("status".to_string()),
+        ];
+        let op = prop_oneof![
+            (prop_oneof![
+                Just("alice".to_string()),
+                Just("bob".to_string()),
+                Just("GET".to_string()),
+                Just("PUT".to_string()),
+                Just("ok".to_string())
+            ])
+            .prop_map(FilterOp::Equals),
+            (prop_oneof![
+                Just("alice".to_string()),
+                Just("bob".to_string()),
+                Just("charlie".to_string())
+            ])
+            .prop_map(FilterOp::NotEquals),
+            (prop_oneof![
+                Just("ali".to_string()),
+                Just("bo".to_string()),
+                Just("GE".to_string())
+            ])
+            .prop_map(FilterOp::Contains),
+        ];
+        (field, op).prop_map(|(field, op)| FieldFilter { field, op })
+    }
+
+    /// Build a small `QueryResult` from a seed so properties can explore the
+    /// "some match / some don't" space without paying `serde_json` costs.
+    fn sample_rows(seed: u32) -> QueryResult {
+        QueryResult::from_maps(vec![
+            json_row!("user" => "alice", "op" => "GET",  "status" => "ok"),
+            json_row!("user" => "bob",   "op" => "PUT",  "status" => "ok"),
+            json_row!("user" => "alice", "op" => "PUT",  "status" => "err"),
+            json_row!("user" => "charlie", "op" => "GET", "status" => format!("code-{seed}")),
+        ])
+    }
+
+    /// Serialize a row set to a deterministic string for comparison —
+    /// avoids relying on `HashMap` iteration order across `QueryResult::to_maps`.
+    fn row_fingerprints(qr: &QueryResult) -> Vec<String> {
+        let mut rows: Vec<String> = qr
+            .to_maps()
+            .into_iter()
+            .map(|row| {
+                let mut pairs: Vec<(String, String)> = row
+                    .into_iter()
+                    .map(|(k, v)| (k, v.as_str().unwrap_or("").to_string()))
+                    .collect();
+                pairs.sort();
+                pairs
+                    .into_iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>()
+                    .join("|")
+            })
+            .collect();
+        rows.sort();
+        rows
+    }
+
+    // SE-9: Filter AND is commutative — apply_filters is invariant under
+    // filter reordering. If this fails, a filter has hidden state or the
+    // evaluator short-circuits incorrectly.
+    proptest! {
+        #[test]
+        fn apply_filters_is_order_invariant(
+            filters in proptest::collection::vec(arbitrary_filter(), 0..4),
+            seed in 0u32..100,
+        ) {
+            let qr = sample_rows(seed);
+
+            let forward = apply_filters(&qr, &filters).unwrap_or_else(|| qr.clone());
+
+            let mut reversed = filters.clone();
+            reversed.reverse();
+            let backward = apply_filters(&qr, &reversed).unwrap_or_else(|| qr.clone());
+
+            prop_assert_eq!(
+                row_fingerprints(&forward),
+                row_fingerprints(&backward),
+                "filter order changed result set"
+            );
+        }
+    }
+
+    // SE-10: Filter AND is idempotent — applying the same filters twice
+    // produces the same result as applying them once. This guards against
+    // stateful mutation in the row maps (e.g. if apply_filters mistakenly
+    // consumed values) and against non-deterministic iteration.
+    proptest! {
+        #[test]
+        fn apply_filters_is_idempotent(
+            filters in proptest::collection::vec(arbitrary_filter(), 1..4),
+            seed in 0u32..100,
+        ) {
+            let qr = sample_rows(seed);
+
+            let once = apply_filters(&qr, &filters).unwrap_or_else(|| qr.clone());
+            let twice = apply_filters(&once, &filters).unwrap_or_else(|| once.clone());
+
+            prop_assert_eq!(
+                row_fingerprints(&once),
+                row_fingerprints(&twice),
+                "applying filters twice changed the result"
+            );
+        }
+    }
+
+    // SE-11: Filter AND is associative w.r.t. splitting — evaluating
+    // [a, b, c] in one pass produces the same row set as evaluating [a]
+    // then [b] then [c] sequentially. This is what justifies the pushdown
+    // optimization: a subset of filters can run early (at the Arrow
+    // layer) without changing the final semantics.
+    proptest! {
+        #[test]
+        fn apply_filters_is_sequentially_associative(
+            filters in proptest::collection::vec(arbitrary_filter(), 1..4),
+            seed in 0u32..100,
+        ) {
+            let qr = sample_rows(seed);
+
+            let one_pass = apply_filters(&qr, &filters).unwrap_or_else(|| qr.clone());
+
+            let mut sequential = qr.clone();
+            for f in &filters {
+                sequential = apply_filters(&sequential, std::slice::from_ref(f))
+                    .unwrap_or(sequential);
+            }
+
+            prop_assert_eq!(
+                row_fingerprints(&one_pass),
+                row_fingerprints(&sequential),
+                "sequential vs one-pass filter evaluation disagree"
+            );
         }
     }
 }
