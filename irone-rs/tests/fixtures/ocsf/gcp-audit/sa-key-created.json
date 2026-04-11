@@ -1,0 +1,58 @@
+{
+  "activity_id": 1,
+  "activity_name": "Create",
+  "category_name": "Identity & Access Management",
+  "category_uid": 3,
+  "class_name": "Account Change",
+  "class_uid": 3001,
+  "type_uid": 300101,
+  "actor": {
+    "user": {
+      "name": "attacker@example.test",
+      "type": "User",
+      "type_id": 1,
+      "uid": "attacker@example.test"
+    }
+  },
+  "api": {
+    "operation": "google.iam.admin.v1.CreateServiceAccountKey",
+    "service": {
+      "name": "iam.googleapis.com"
+    },
+    "response": {
+      "code": 200,
+      "message": "OK"
+    },
+    "request": {
+      "uid": "projects/example-project/serviceAccounts/svc@example-project.iam.gserviceaccount.com",
+      "data": {
+        "name": "projects/example-project/serviceAccounts/svc@example-project.iam.gserviceaccount.com"
+      }
+    }
+  },
+  "resources": [
+    {
+      "type": "iam.googleapis.com/ServiceAccountKey",
+      "uid": "projects/example-project/serviceAccounts/svc@example-project.iam.gserviceaccount.com/keys/0000000000000000000000000000000000000001"
+    }
+  ],
+  "src_endpoint": {
+    "ip": "198.51.100.88"
+  },
+  "time": "2026-01-01T16:20:00Z",
+  "status": "Success",
+  "status_id": 1,
+  "cloud": {
+    "provider": "GCP",
+    "region": "us-central1",
+    "project": {
+      "uid": "example-project"
+    }
+  },
+  "metadata": {
+    "product": {
+      "name": "Cloud Audit Logs",
+      "vendor_name": "Google"
+    }
+  }
+}

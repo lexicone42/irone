@@ -1,0 +1,52 @@
+{
+  "activity_id": 2,
+  "activity_name": "Read",
+  "category_name": "Application Activity",
+  "category_uid": 6,
+  "class_name": "API Activity",
+  "class_uid": 6003,
+  "type_uid": 600302,
+  "actor": {
+    "user": {
+      "name": "analyst",
+      "type": "AssumedRole",
+      "type_id": 2,
+      "uid": "arn:aws:sts::123456789012:assumed-role/ReadOnly/analyst",
+      "account": {
+        "uid": "123456789012"
+      }
+    }
+  },
+  "api": {
+    "operation": "GetCallerIdentity",
+    "service": {
+      "name": "sts.amazonaws.com"
+    },
+    "response": {
+      "code": 200,
+      "message": "Success"
+    },
+    "request": {
+      "uid": "00000000-0000-0000-0000-000000000003"
+    }
+  },
+  "src_endpoint": {
+    "ip": "192.0.2.5"
+  },
+  "time": "2026-01-01T14:40:00Z",
+  "status": "Success",
+  "status_id": 1,
+  "cloud": {
+    "provider": "AWS",
+    "region": "us-west-2",
+    "account": {
+      "uid": "123456789012"
+    }
+  },
+  "metadata": {
+    "product": {
+      "name": "CloudTrail",
+      "vendor_name": "AWS"
+    }
+  }
+}
