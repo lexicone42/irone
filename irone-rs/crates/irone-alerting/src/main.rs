@@ -122,6 +122,13 @@ async fn run_detections(sdk_config: &aws_config::SdkConfig) -> Result<AlertResul
             .run_all(&connector, None, None, 60, Some(source.as_str()))
             .await;
         tracing::info!(source, rules = source_results.len(), "source scan complete");
+
+        // Persist this source's runs with the correct source_name
+        // attribution. Doing it per-source keeps the source label
+        // accurate in DynamoDB — previously the whole batch was
+        // hardcoded to "cloudtrail".
+        persist_detection_runs(sdk_config, &source_results, source).await;
+
         results.extend(source_results);
     }
 
@@ -137,9 +144,6 @@ async fn run_detections(sdk_config: &aws_config::SdkConfig) -> Result<AlertResul
         sources_scanned = sources_to_scan.len(),
         "multi-source detection run complete"
     );
-
-    // Persist detection run records to DynamoDB (so web Lambda's /detections/history works)
-    persist_detection_runs(sdk_config, &results).await;
 
     // Build notifiers
     let sns_alerts = SnsNotifier::new(sdk_config, alerts_topic);
@@ -303,7 +307,11 @@ async fn run_freshness_check(
 ///
 /// Writes all detection run results (triggered and non-triggered) so the
 /// web Lambda's `/api/detections/history` endpoint can show scheduled runs.
-async fn persist_detection_runs(sdk_config: &aws_config::SdkConfig, results: &[DetectionResult]) {
+async fn persist_detection_runs(
+    sdk_config: &aws_config::SdkConfig,
+    results: &[DetectionResult],
+    source_name: &str,
+) {
     let table = match std::env::var("SECDASH_INVESTIGATIONS_TABLE") {
         Ok(t) if !t.is_empty() => t,
         _ => return,
@@ -346,7 +354,10 @@ async fn persist_detection_runs(sdk_config: &aws_config::SdkConfig, results: &[D
                 AttributeValue::S(r.executed_at.to_rfc3339()),
             );
             item.insert("lookback_minutes".into(), AttributeValue::N("60".into()));
-            item.insert("source_name".into(), AttributeValue::S("cloudtrail".into()));
+            item.insert(
+                "source_name".into(),
+                AttributeValue::S(source_name.to_string()),
+            );
             if let Some(ref err) = r.error {
                 item.insert("error_message".into(), AttributeValue::S(err.clone()));
             }
