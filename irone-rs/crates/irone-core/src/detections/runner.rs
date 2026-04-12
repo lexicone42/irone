@@ -60,6 +60,15 @@ impl DetectionRunner {
     /// Maximum time a detection query may run before being cancelled.
     const QUERY_TIMEOUT: StdDuration = StdDuration::from_secs(30);
 
+    /// Shared scans use a higher limit than individual per-rule scans.
+    /// Per-rule scans apply pushdown filters that narrow to a tiny
+    /// subset, so `limit=5000` is plenty. Shared scans have no pushdown,
+    /// so the same limit truncates data before rare-pattern rules see
+    /// their matching events. 100K is large enough for an hour of
+    /// `CloudTrail` across multiple accounts while staying well within
+    /// Lambda's 1 GB memory budget.
+    const SHARED_SCAN_LIMIT: usize = 100_000;
+
     /// Run a single detection rule.
     ///
     /// Dispatches to either `DataConnector::query` (SQL rules) or
@@ -234,7 +243,6 @@ impl DetectionRunner {
         // Partition rules: OCSF rules get grouped by event_class for the
         // scan cache, non-OCSF rules run individually through run_rule.
         // We need the max limit per group so every rule gets at least its
-        // requested window size out of the shared scan.
         let mut ocsf_groups: HashMap<OCSFEventClass, (usize, Vec<String>)> = HashMap::new();
         let mut individual_rule_ids: Vec<String> = Vec::new();
 
@@ -243,12 +251,12 @@ impl DetectionRunner {
                 continue;
             };
             match rule.ocsf_group_key() {
-                Some((event_class, limit)) => {
-                    let entry = ocsf_groups
+                Some((event_class, _per_rule_limit)) => {
+                    ocsf_groups
                         .entry(event_class)
-                        .or_insert_with(|| (0, Vec::new()));
-                    entry.0 = entry.0.max(limit);
-                    entry.1.push(id);
+                        .or_insert_with(|| (Self::SHARED_SCAN_LIMIT, Vec::new()))
+                        .1
+                        .push(id);
                 }
                 None => individual_rule_ids.push(id),
             }
