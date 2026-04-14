@@ -765,19 +765,28 @@ impl IcebergConnector {
         // Downloads are fully parallelized, then decode+filter runs
         // sequentially to preserve the early-exit `row_limit` semantics
         // and keep memory bounded.
+        // Download Parquet files in parallel, chunked to avoid S3 rate
+        // limiting. Unbounded join_all with 500+ concurrent GetObject
+        // requests triggers intermittent 503 SlowDown — chunking to 50
+        // stays well within S3's per-prefix rate limit while keeping
+        // the download phase under 2 seconds.
         let dl_start = std::time::Instant::now();
-        let download_futures: Vec<_> = tasks
-            .iter()
-            .map(|task| {
-                let path = task.data_file_path.clone();
-                let s3 = self.s3.clone();
-                async move {
-                    let result = download_parquet_s3(&s3, &path).await;
-                    (path, result)
-                }
-            })
-            .collect();
-        let downloaded = futures::future::join_all(download_futures).await;
+        let mut downloaded: Vec<(String, Result<bytes::Bytes, AwsError>)> =
+            Vec::with_capacity(tasks.len());
+        for chunk in tasks.chunks(50) {
+            let futs: Vec<_> = chunk
+                .iter()
+                .map(|task| {
+                    let path = task.data_file_path.clone();
+                    let s3 = self.s3.clone();
+                    async move {
+                        let result = download_parquet_s3(&s3, &path).await;
+                        (path, result)
+                    }
+                })
+                .collect();
+            downloaded.extend(futures::future::join_all(futs).await);
+        }
         let dl_ms = dl_start.elapsed().as_secs_f64() * 1000.0;
         let dl_bytes: usize = downloaded
             .iter()
@@ -1109,7 +1118,6 @@ impl SecurityLakeQueries for IcebergConnector {
         limit: usize,
         filters: Option<&[ColumnFilter]>,
     ) -> Result<QueryResult, SecurityLakeError> {
-        let safe_limit = limit.min(10_000);
         let table = self
             .load_table()
             .await
@@ -1143,7 +1151,7 @@ impl SecurityLakeQueries for IcebergConnector {
             class_filter
         };
 
-        self.execute_scan(scan, Some(safe_limit), Some(row_filter))
+        self.execute_scan(scan, Some(limit), Some(row_filter))
             .await
             .map_err(|e| SecurityLakeError::QueryFailed(e.to_string()))
     }
