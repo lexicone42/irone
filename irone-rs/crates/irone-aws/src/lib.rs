@@ -37,6 +37,7 @@ use irone_core::connectors::ocsf::{
     ColumnFilter, OCSFEventClass, SecurityLakeError, SecurityLakeQueries,
 };
 use irone_core::connectors::result::QueryResult;
+use irone_core::metrics::MetricDocument;
 
 use crate::iceberg::IcebergConnector;
 use crate::security_lake::SecurityLakeConnector;
@@ -181,11 +182,24 @@ pub async fn create_connector(
                 return ConnectorKind::Iceberg(Box::new(c));
             }
             Err(e) => {
-                tracing::warn!(
+                // error!, not warn!: falling back means every query on this
+                // source silently moves from the sub-second Iceberg path to
+                // Athena (route53 0.38s -> 1.48s, security-hub 0.61s -> 4.70s).
+                // Results stay correct, so nothing else surfaces this — a total
+                // loss of the direct-query path used to be a single warn line
+                // nobody read.
+                tracing::error!(
                     source = %source.name,
                     err = %e,
                     "Iceberg init failed, falling back to Athena"
                 );
+                // Emitted only on fallback, so absence of data is the healthy
+                // state and the alarm can treat missing as not-breaching.
+                MetricDocument::new()
+                    .count("IcebergFallbacks", 1)
+                    .property("source", source.name.clone())
+                    .property("error", e.to_string())
+                    .emit();
             }
         }
     }

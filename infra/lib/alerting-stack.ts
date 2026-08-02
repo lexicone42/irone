@@ -318,6 +318,31 @@ export class AlertingStack extends cdk.Stack {
     });
     durationAlarm.addAlarmAction(alarmAction);
 
+    // A silent-degradation alarm, not a failure alarm. If IcebergConnector::new
+    // fails, irone falls back to Athena and keeps returning *correct* results —
+    // just 4-12x slower (route53 0.38s -> 1.48s, security-hub 0.61s -> 4.70s).
+    // Nothing else surfaces that: no errors, no failed invocations, no changed
+    // output. The EMF metric is emitted only on fallback, so missing data is
+    // the healthy state.
+    const fallbackAlarm = new cloudwatch.Alarm(this, "IcebergFallbackAlarm", {
+      alarmName: "irone-iceberg-fallback",
+      alarmDescription:
+        "irone: a source fell back from direct Iceberg queries to Athena — correct but far slower",
+      metric: new cloudwatch.Metric({
+        namespace: "irone",
+        metricName: "IcebergFallbacks",
+        period: cdk.Duration.hours(1),
+        statistic: "Sum",
+      }),
+      threshold: 0,
+      evaluationPeriods: 1,
+      comparisonOperator:
+        cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    });
+    fallbackAlarm.addAlarmAction(alarmAction);
+    fallbackAlarm.addOkAction(alarmAction);
+
     const dlqAlarm = new cloudwatch.Alarm(this, "AlertingDlqAlarm", {
       alarmName: "irone-alerting-dlq-not-empty",
       alarmDescription:
