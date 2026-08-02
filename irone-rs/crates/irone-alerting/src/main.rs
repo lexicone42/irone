@@ -150,8 +150,7 @@ async fn run_detections(sdk_config: &aws_config::SdkConfig) -> Result<AlertResul
     let sns_critical = SnsNotifier::new(sdk_config, critical_topic);
 
     let security_hub = if std::env::var("SECDASH_SECURITY_HUB_ENABLED")
-        .map(|v| v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
+        .is_ok_and(|v| v.eq_ignore_ascii_case("true"))
     {
         let account_id = std::env::var("SECDASH_ACCOUNT_ID").unwrap_or_else(|_| "unknown".into());
         Some(SecurityHubNotifier::new(sdk_config, account_id, region))

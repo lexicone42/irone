@@ -205,9 +205,8 @@ pub async fn init_from_env(
 ) -> Result<(DataCatalog, ConnectorKind, String), String> {
     let security_lake_db = std::env::var("SECDASH_SECURITY_LAKE_DB").unwrap_or_default();
     let region = std::env::var("SECDASH_REGION").unwrap_or_else(|_| "us-west-2".into());
-    let use_direct_query = std::env::var("SECDASH_USE_DIRECT_QUERY")
-        .map(|v| v.eq_ignore_ascii_case("true"))
-        .unwrap_or(true);
+    let use_direct_query =
+        std::env::var("SECDASH_USE_DIRECT_QUERY").map_or(true, |v| v.eq_ignore_ascii_case("true"));
 
     let mut catalog = DataCatalog::new();
     if !security_lake_db.is_empty() {

@@ -290,12 +290,10 @@ impl DynamoInvestigationStore {
             return false;
         }
 
-        let is_stale = DateTime::parse_from_rfc3339(&meta.updated_at)
-            .map(|updated| {
-                let age = Utc::now() - updated.with_timezone(&Utc);
-                age.num_minutes() > ENRICHING_TIMEOUT_MINUTES
-            })
-            .unwrap_or(true);
+        let is_stale = DateTime::parse_from_rfc3339(&meta.updated_at).map_or(true, |updated| {
+            let age = Utc::now() - updated.with_timezone(&Utc);
+            age.num_minutes() > ENRICHING_TIMEOUT_MINUTES
+        });
 
         if !is_stale {
             return false;

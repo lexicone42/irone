@@ -61,6 +61,13 @@ fn to_l42_config(app: &AppConfig) -> L42Config {
             vec![app.cognito_passkey_client_id.clone()]
         },
         entity_table: None,
+        // No entity provider is configured (entity_table is None), so strict
+        // ownership would deny every `:own` action outright. Keep it false
+        // until irone wires up an entity table.
+        entity_strict_ownership: false,
+        // Test-only override that repoints the Cognito IDP/token endpoints at a
+        // mock server. Always empty in production.
+        cognito_endpoint: String::new(),
     }
 }
 

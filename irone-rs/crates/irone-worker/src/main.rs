@@ -72,9 +72,8 @@ async fn handler(event: LambdaEvent<WorkerEvent>) -> Result<WorkerResult, Error>
     let (catalog, connector, _region) = irone_aws::init_from_env(&sdk_config, &payload.source_name)
         .await
         .map_err(Error::from)?;
-    let use_direct_query = std::env::var("SECDASH_USE_DIRECT_QUERY")
-        .map(|v| v.eq_ignore_ascii_case("true"))
-        .unwrap_or(true);
+    let use_direct_query =
+        std::env::var("SECDASH_USE_DIRECT_QUERY").map_or(true, |v| v.eq_ignore_ascii_case("true"));
 
     // 3. Full enrichment: graph + timeline
     let mut builder = GraphBuilder::new();

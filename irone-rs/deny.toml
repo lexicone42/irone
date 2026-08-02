@@ -37,8 +37,30 @@ skip-tree = [
 
 [advisories]
 # Deny any crate with a known vulnerability (default behavior in v0.14+)
+#
+# Everything below is blocked upstream — irone pins none of these directly, and
+# no semver-compatible fix exists. Revisit when iceberg-rust moves past 0.8.0
+# (which would pull a newer opendal/reqsign) and when aws-smithy-runtime drops
+# its rustls 0.21 path. Recheck with `cargo deny check advisories`.
 ignore = [
     "RUSTSEC-2024-0436",  # paste unmaintained — transitive from iceberg, no fix available
+
+    # quick-xml <0.41: quadratic attribute-duplicate scan (0194) and unbounded
+    # namespace allocation in NsReader (0195). Reached via
+    # opendal 0.55 -> iceberg 0.8.0, used to parse S3 list/error responses.
+    # Both are DoS-shaped and require attacker-controlled XML; irone only ever
+    # parses responses from AWS S3 endpoints, so exposure is limited.
+    "RUSTSEC-2026-0194",
+    "RUSTSEC-2026-0195",
+
+    # rustls-webpki 0.101.7 (via the legacy rustls 0.21 path in
+    # aws-smithy-runtime): name-constraint validation bugs (0098, 0099) and a
+    # reachable CRL-parsing panic (0104). These matter when validating certs
+    # from a hostile CA; irone's TLS peers are AWS service endpoints.
+    # The 0.103.x copy in the tree is patched to 0.103.13.
+    "RUSTSEC-2026-0098",
+    "RUSTSEC-2026-0099",
+    "RUSTSEC-2026-0104",
 ]
 
 [sources]
