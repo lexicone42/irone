@@ -586,7 +586,9 @@ async fn auto_investigate(
 async fn main() -> Result<(), Error> {
     tracing_subscriber::fmt().json().with_target(false).init();
 
-    lambda_runtime::run(service_fn(handler)).await
+    // Box::pin keeps the ~17KB handler future off the stack; it crossed
+    // clippy's large_futures threshold with the arrow 58 / aws-sdk bump.
+    Box::pin(lambda_runtime::run(service_fn(handler))).await
 }
 
 #[cfg(test)]

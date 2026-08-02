@@ -232,7 +232,11 @@ async fn handler(event: LambdaEvent<WorkerEvent>) -> Result<WorkerResult, Error>
 async fn main() -> Result<(), Error> {
     tracing_subscriber::fmt().json().with_target(false).init();
 
-    lambda_runtime::run(service_fn(handler)).await
+    // Box::pin keeps the ~18KB handler future off the stack. The enrichment
+    // path (graph build + cross-source + IAM) makes this the largest future in
+    // the workspace, and it grew past clippy's large_futures threshold with the
+    // arrow 58 / aws-sdk bump.
+    Box::pin(lambda_runtime::run(service_fn(handler))).await
 }
 
 #[cfg(test)]

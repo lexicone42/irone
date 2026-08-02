@@ -39,17 +39,28 @@ skip-tree = [
 # Deny any crate with a known vulnerability (default behavior in v0.14+)
 #
 # Everything below is blocked upstream — irone pins none of these directly, and
-# no semver-compatible fix exists. Revisit when iceberg-rust moves past 0.8.0
-# (which would pull a newer opendal/reqsign) and when aws-smithy-runtime drops
-# its rustls 0.21 path. Recheck with `cargo deny check advisories`.
+# no semver-compatible fix exists. Recheck with `cargo deny check advisories`.
 ignore = [
     "RUSTSEC-2024-0436",  # paste unmaintained — transitive from iceberg, no fix available
 
     # quick-xml <0.41: quadratic attribute-duplicate scan (0194) and unbounded
-    # namespace allocation in NsReader (0195). Reached via
-    # opendal 0.55 -> iceberg 0.8.0, used to parse S3 list/error responses.
-    # Both are DoS-shaped and require attacker-controlled XML; irone only ever
-    # parses responses from AWS S3 endpoints, so exposure is limited.
+    # namespace allocation in NsReader (0195). Both need >= 0.41.0.
+    #
+    # As of iceberg 0.10.1 the tree carries two copies. The reqsign leg is now
+    # CLEAN — reqsign 0.16 (quick-xml 0.37.5) is gone, replaced by
+    # reqsign-aws-v4 3.x on the patched 0.41.0. The remaining vulnerable copy
+    # is 0.39.4 via:
+    #   opendal-core 0.57 / opendal-service-s3 0.57
+    #     <- iceberg-storage-opendal 0.10.1 <- iceberg-catalog-glue 0.10.1
+    #
+    # opendal 0.58 (2026-07-10) ships quick-xml 0.41, but
+    # iceberg-storage-opendal 0.10.1 declares `opendal = "0.57"` and ^0.57
+    # excludes it. 0.10.1 (2026-08-01) is the newest published iceberg, so
+    # there is no version of this we can reach today. Clears when iceberg-rust
+    # releases on opendal 0.58 — no upstream issue tracks this yet.
+    #
+    # Both are DoS-shaped and need attacker-controlled XML. irone reaches this
+    # parser only on a non-2xx S3 error response — AWS-generated XML over TLS.
     "RUSTSEC-2026-0194",
     "RUSTSEC-2026-0195",
 
