@@ -9,6 +9,7 @@ members = [
     "crates/irone-health-checker",
     "crates/irone-worker",
     "crates/irone-alerting",
+    "crates/irone-forwarder",
 ]
 
 [workspace.package]

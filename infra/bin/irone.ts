@@ -68,6 +68,10 @@ const alerting = new AlertingStack(app, "secdash-alerting", {
   env,
   healthCacheTableName: "secdash_health_cache",
   alertingLambdaCodePath: lambdaCodePath("irone-alerting"),
+  forwarderLambdaCodePath: lambdaCodePath("irone-forwarder"),
+  // Kept out of source and out of the committed template — export
+  // SECDASH_ALERT_WEBHOOK_URL before `cdk deploy`.
+  alertWebhookUrl: process.env.SECDASH_ALERT_WEBHOOK_URL,
   reportBucket: web.reportBucketName,
   investigationStateMachineArn: pipeline.stateMachineArn,
   investigationsTableName: pipeline.investigationsTableName,

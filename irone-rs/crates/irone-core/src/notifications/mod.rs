@@ -1,6 +1,8 @@
 // Notification types — SecurityAlert + NotificationChannel trait
 // The Python version never had a models.py for this; we define the trait here.
 
+pub mod webhook;
+
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};

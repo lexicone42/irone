@@ -4,8 +4,8 @@ import * as cwActions from "aws-cdk-lib/aws-cloudwatch-actions";
 import * as events from "aws-cdk-lib/aws-events";
 import * as targets from "aws-cdk-lib/aws-events-targets";
 import * as iam from "aws-cdk-lib/aws-iam";
+import * as eventSources from "aws-cdk-lib/aws-lambda-event-sources";
 import * as sns from "aws-cdk-lib/aws-sns";
-import * as subscriptions from "aws-cdk-lib/aws-sns-subscriptions";
 import * as sqs from "aws-cdk-lib/aws-sqs";
 import { Construct } from "constructs";
 import { RustLambda } from "./constructs/rust-lambda.js";
@@ -14,6 +14,16 @@ export interface AlertingStackProps extends cdk.StackProps {
   readonly healthCacheTableName: string;
   /** Path to cargo-lambda output for irone-alerting (undefined = dummy). */
   readonly alertingLambdaCodePath?: string;
+  /** Path to cargo-lambda output for irone-forwarder (undefined = dummy). */
+  readonly forwarderLambdaCodePath?: string;
+  /**
+   * Webhook the forwarder POSTs alerts to (Slack-compatible `{"text": ...}`).
+   *
+   * Read from the `SECDASH_ALERT_WEBHOOK_URL` environment variable at synth
+   * time so the URL never lands in source or in the CloudFormation template as
+   * a literal in version control.
+   */
+  readonly alertWebhookUrl?: string;
   /** S3 bucket for investigation artifacts. */
   readonly reportBucket?: string;
   /** Step Functions state machine ARN for investigation enrichment. */
@@ -46,20 +56,20 @@ export class AlertingStack extends cdk.Stack {
       criticalAlertsTopic.node.defaultChild as sns.CfnTopic
     ).overrideLogicalId("CriticalAlertsTopicF16F2E77");
 
-    // Email subscriptions.
+    // --- Alert delivery ---
     //
-    // CAUTION: CloudFormation creates these in `PendingConfirmation` state. AWS
-    // deletes unconfirmed email subscriptions after 72 hours, but CloudFormation
-    // still believes the resource exists — so a later `cdk deploy` will NOT
-    // recreate it. That is exactly how both topics silently reached 0 subscribers.
-    // If you redeploy this stack, confirm the emails within 3 days or re-subscribe
-    // out of band.
-    alertsTopic.addSubscription(
-      new subscriptions.EmailSubscription("bryan.egan@gmail.com")
-    );
-    criticalAlertsTopic.addSubscription(
-      new subscriptions.EmailSubscription("bryan.egan@gmail.com")
-    );
+    // Email subscriptions are deliberately NOT declared here. They do not work
+    // on this account: `Subscribe` returns `pending confirmation`, then SNS
+    // reaps the subscription minutes later. Across three attempts and two
+    // addresses, CloudTrail recorded zero `ConfirmSubscription` events and zero
+    // `Unsubscribe` calls — the confirmation mail never arrives and no API
+    // exposes why. CloudFormation makes this worse: it creates the subscription
+    // pending, AWS deletes it, and CFN still believes the resource exists, so
+    // later deploys never recreate it. Both topics sat at zero subscribers for
+    // months with the CDK insisting otherwise.
+    //
+    // Delivery goes through the forwarder Lambda below instead. An SNS-to-Lambda
+    // subscription is auto-confirmed, so there is no handshake to fail.
 
     // --- Dead-letter queue for failed async alerting invocations ---
     //
@@ -76,6 +86,50 @@ export class AlertingStack extends cdk.Stack {
       queueName: "secdash-alerting-dlq",
       retentionPeriod: cdk.Duration.days(14),
     });
+
+    // --- Forwarder Lambda: SNS -> webhook ---
+    const forwarder = new RustLambda(this, "Forwarder", {
+      codePath: props.forwarderLambdaCodePath,
+      functionName: "secdash-forwarder",
+      description: "irone alert forwarder (Rust, SNS -> webhook)",
+      memorySize: 256,
+      timeout: 30,
+      environment: {
+        SECDASH_ALERT_WEBHOOK_URL: props.alertWebhookUrl ?? "",
+      },
+    });
+
+    forwarder.function.addEventSource(
+      new eventSources.SnsEventSource(alertsTopic)
+    );
+    forwarder.function.addEventSource(
+      new eventSources.SnsEventSource(criticalAlertsTopic)
+    );
+
+    // The forwarder must not publish to the topics it consumes — that is a
+    // loop. Its failures surface through its own error alarm below instead.
+    const forwarderErrorAlarm = new cloudwatch.Alarm(
+      this,
+      "ForwarderErrorsAlarm",
+      {
+        alarmName: "irone-forwarder-errors",
+        alarmDescription:
+          "irone: the alert forwarder failed — alerts are not reaching the webhook",
+        metric: forwarder.function.metricErrors({
+          period: cdk.Duration.minutes(5),
+          statistic: "Sum",
+        }),
+        threshold: 0,
+        evaluationPeriods: 1,
+        comparisonOperator:
+          cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
+        treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+      }
+    );
+    // Deliberately no SNS action: notifying about a broken notifier through the
+    // broken notifier is circular. This one is watched in the console, and it
+    // is the single alarm whose failure mode cannot be self-reported.
+    void forwarderErrorAlarm;
 
     // --- Alerting Lambda ---
     const alertingLambda = new RustLambda(this, "Alerting", {

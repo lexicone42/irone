@@ -3110,6 +3110,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "irone-forwarder"
+version = "0.1.0"
+dependencies = [
+ "irone-core",
+ "lambda_runtime",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "irone-health-checker"
 version = "0.1.0"
 dependencies = [
