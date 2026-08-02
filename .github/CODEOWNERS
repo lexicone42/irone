@@ -1,0 +1,9 @@
+# Default owner for everything
+* @lexicone42
+
+# Security-critical paths require explicit review
+/irone-rs/crates/irone-auth/ @lexicone42
+/irone-rs/crates/irone-aws/src/secrets.rs @lexicone42
+/infra/ @lexicone42
+/scripts/ @lexicone42
+/.github/ @lexicone42

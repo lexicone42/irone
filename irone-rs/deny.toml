@@ -53,11 +53,19 @@ ignore = [
     "RUSTSEC-2026-0194",
     "RUSTSEC-2026-0195",
 
-    # rustls-webpki 0.101.7 (via the legacy rustls 0.21 path in
-    # aws-smithy-runtime): name-constraint validation bugs (0098, 0099) and a
-    # reachable CRL-parsing panic (0104). These matter when validating certs
-    # from a hostile CA; irone's TLS peers are AWS service endpoints.
-    # The 0.103.x copy in the tree is patched to 0.103.13.
+    # rustls-webpki 0.101.7: name-constraint validation bugs (0098, 0099) and a
+    # reachable CRL-parsing panic (0104).
+    #
+    # Reached only via rustls 0.21 <- hyper-rustls 0.24 <- the "acceptor"
+    # feature of aws-smithy-http-client, which its "default" feature turns on.
+    # "acceptor" is server-side TLS; irone never accepts TLS connections
+    # (API Gateway terminates, Lambda speaks plain HTTP inward). Outbound
+    # traffic uses the other copy in the tree, rustls 0.23 with a patched
+    # rustls-webpki 0.103.13.
+    #
+    # Not suppressible from here: cargo unifies features, so aws-smithy-runtime
+    # enabling aws-smithy-http-client/default wins regardless of what irone
+    # declares. Clears when AWS bumps hyper-rustls.
     "RUSTSEC-2026-0098",
     "RUSTSEC-2026-0099",
     "RUSTSEC-2026-0104",
