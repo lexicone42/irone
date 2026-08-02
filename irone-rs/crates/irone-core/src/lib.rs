@@ -5,6 +5,7 @@ pub mod connectors;
 pub mod detections;
 pub mod graph;
 pub mod investigator;
+pub mod metrics;
 pub mod notifications;
 pub mod playbooks;
 pub mod reports;

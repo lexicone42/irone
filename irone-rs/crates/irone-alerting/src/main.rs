@@ -10,6 +10,7 @@ use irone_core::audit;
 use irone_core::catalog::DataCatalog;
 use irone_core::detections::{DetectionResult, DetectionRunner, Severity};
 use irone_core::graph::GraphBuilder;
+use irone_core::metrics::MetricDocument;
 use irone_core::notifications::{NotificationChannel, SecurityAlert};
 use lambda_runtime::{Error, LambdaEvent, service_fn};
 use serde::{Deserialize, Serialize};
@@ -104,8 +105,14 @@ async fn run_detections(sdk_config: &aws_config::SdkConfig) -> Result<AlertResul
         "scanning sources"
     );
 
+    let run_start = std::time::Instant::now();
     let mut results: Vec<DetectionResult> = Vec::new();
     let mut last_region = region.clone();
+    // Per-source rule counts ride along as an EMF property rather than a
+    // dimension — dimensioning by source would multiply billed metric count
+    // by the number of sources for no alarming benefit.
+    let mut rules_per_source: Vec<String> = Vec::new();
+    let mut sources_failed = 0_usize;
 
     for source in &sources_to_scan {
         tracing::info!(source, "initializing connector");
@@ -114,6 +121,7 @@ async fn run_detections(sdk_config: &aws_config::SdkConfig) -> Result<AlertResul
                 Ok(tuple) => tuple,
                 Err(e) => {
                     tracing::error!(source, error = %e, "connector init failed — skipping source");
+                    sources_failed += 1;
                     continue;
                 }
             };
@@ -122,6 +130,7 @@ async fn run_detections(sdk_config: &aws_config::SdkConfig) -> Result<AlertResul
             .run_all(&connector, None, None, 60, Some(source.as_str()))
             .await;
         tracing::info!(source, rules = source_results.len(), "source scan complete");
+        rules_per_source.push(format!("{source}={}", source_results.len()));
 
         // Persist this source's runs with the correct source_name
         // attribution. Doing it per-source keeps the source label
@@ -144,6 +153,19 @@ async fn run_detections(sdk_config: &aws_config::SdkConfig) -> Result<AlertResul
         sources_scanned = sources_to_scan.len(),
         "multi-source detection run complete"
     );
+
+    // Four undimensioned metrics ≈ $1.20/mo. Everything else is a free
+    // searchable property. DetectionsTriggered is the one that makes irone's
+    // silence legible: a flat zero line is the signal a canary would break.
+    MetricDocument::new()
+        .count("DetectionsTriggered", triggered_count)
+        .count("RulesChecked", rules_checked)
+        .count("SourcesScanned", sources_to_scan.len())
+        .duration_ms("RunDurationMs", run_start.elapsed())
+        .property("sources", sources_to_scan.join(","))
+        .property("rules_per_source", rules_per_source.join(","))
+        .property("sources_failed", sources_failed as u64)
+        .emit();
 
     // Build notifiers
     let sns_alerts = SnsNotifier::new(sdk_config, alerts_topic);

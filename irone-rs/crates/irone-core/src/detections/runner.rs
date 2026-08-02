@@ -199,6 +199,10 @@ impl DetectionRunner {
     /// `buffer_unordered`. SQL and dual-target rules don't fit the cache
     /// (they produce distinct queries) and fall through to per-rule
     /// execution via `run_rule`.
+    #[tracing::instrument(
+        skip(self, connector, start, end),
+        fields(source = source_name.unwrap_or("all"), rules_run, triggered)
+    )]
     pub async fn run_all<C: DataConnector + SecurityLakeQueries>(
         &self,
         connector: &C,
@@ -309,6 +313,14 @@ impl DetectionRunner {
         // Single aggregate summary at info level.
         let triggered = results.iter().filter(|r| r.triggered).count();
         let errored = results.iter().filter(|r| r.error.is_some()).count();
+
+        // Backfill the span fields declared empty on #[instrument] so the
+        // enclosing span — and any X-Ray segment derived from it — carries the
+        // outcome, not just the inputs.
+        let span = tracing::Span::current();
+        span.record("rules_run", results.len());
+        span.record("triggered", triggered);
+
         info!(
             total_rules = total,
             triggered,

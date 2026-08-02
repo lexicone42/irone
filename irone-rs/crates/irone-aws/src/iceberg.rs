@@ -728,6 +728,10 @@ impl IcebergConnector {
     ///
     /// Callers that only need a count + sample can avoid full JSON materialization
     /// by calling this directly and only converting the first N rows.
+    #[tracing::instrument(
+        skip(self, scan, row_filter),
+        fields(source = %self.source.name, file_count, total_rows)
+    )]
     async fn execute_scan_lazy(
         &self,
         scan: TableScan,
@@ -744,6 +748,7 @@ impl IcebergConnector {
             .await
             .map_err(|e| AwsError::QueryFailed(format!("failed to collect scan tasks: {e}")))?;
 
+        tracing::Span::current().record("file_count", tasks.len());
         tracing::info!(file_count = tasks.len(), "Iceberg scan planned");
 
         if tasks.is_empty() {
@@ -851,6 +856,7 @@ impl IcebergConnector {
             files_read = tasks.len(),
             "Iceberg scan complete"
         );
+        tracing::Span::current().record("total_rows", total_rows);
         Ok((total_rows, all_batches))
     }
 

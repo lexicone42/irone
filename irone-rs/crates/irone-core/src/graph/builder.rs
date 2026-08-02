@@ -59,6 +59,10 @@ impl GraphBuilder {
     ///
     /// When `security_lake` is `Some`, enrichment queries are executed for
     /// each extracted user and IP (up to 10 each).
+    #[tracing::instrument(
+        skip(self, result, security_lake),
+        fields(rule_id = %result.rule_id, enriched = security_lake.is_some())
+    )]
     pub async fn build_from_detection<S: SecurityLakeQueries>(
         &mut self,
         result: &DetectionResult,
