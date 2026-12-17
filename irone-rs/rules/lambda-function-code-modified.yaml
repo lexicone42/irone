@@ -39,7 +39,7 @@ filters:
   - field: status
     equals: Success
   - field: actor.session.issuer
-    not_contains: cdk-hnb659fds-cfn-exec-role
+    not_regex: '^arn:aws:iam::\d{12}:role/cdk-hnb659fds-cfn-exec-role-\d{12}-(us-west-2|us-east-1)$'
 
 test_cases:
   - name: triggers on a single code update by an assumed role

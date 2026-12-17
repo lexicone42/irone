@@ -728,11 +728,6 @@ fn parse_filters(
             .and_then(serde_yaml::Value::as_str)
         {
             FilterOp::Contains(v.to_string())
-        } else if let Some(v) = fmap
-            .get(yaml_key("not_contains"))
-            .and_then(serde_yaml::Value::as_str)
-        {
-            FilterOp::NotContains(v.to_string())
         } else if let Some(seq) = fmap
             .get(yaml_key("in"))
             .and_then(serde_yaml::Value::as_sequence)
@@ -748,6 +743,13 @@ fn parse_filters(
         {
             let re = Regex::new(v).map_err(|e| format!("Invalid regex '{v}' in filter: {e}"))?;
             FilterOp::Regex(re)
+        } else if let Some(v) = fmap
+            .get(yaml_key("not_regex"))
+            .and_then(serde_yaml::Value::as_str)
+        {
+            let re =
+                Regex::new(v).map_err(|e| format!("Invalid not_regex '{v}' in filter: {e}"))?;
+            FilterOp::NotRegex(re)
         } else {
             return Err(format!("Filter for field '{field}' has no valid operator").into());
         };
@@ -762,8 +764,8 @@ fn parse_filters(
 ///
 /// All filter ops except `Regex` are now pushable to the Arrow layer.
 /// `Equals` → `StringEquals`, `In` → `StringIn`, `Contains` → `StringContains`,
-/// `NotEquals` → `StringNotEquals`. `Regex` and `NotContains` stay post-query
-/// filters (the Arrow layer has no negated-substring mask).
+/// `NotEquals` → `StringNotEquals`. `Regex` and `NotRegex` stay post-query
+/// filters.
 fn split_filters(filters: &[FieldFilter]) -> (Vec<ColumnFilter>, Vec<FieldFilter>) {
     let mut pushdown = Vec::new();
     let mut post = Vec::new();
@@ -785,7 +787,7 @@ fn split_filters(filters: &[FieldFilter]) -> (Vec<ColumnFilter>, Vec<FieldFilter
                 path: f.field.clone(),
                 value: val.clone(),
             }),
-            FilterOp::Regex(_) | FilterOp::NotContains(_) => post.push(f.clone()),
+            FilterOp::Regex(_) | FilterOp::NotRegex(_) => post.push(f.clone()),
         }
     }
     (pushdown, post)

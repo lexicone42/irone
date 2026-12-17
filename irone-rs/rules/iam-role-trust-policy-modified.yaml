@@ -35,9 +35,9 @@ filters:
   - field: status
     equals: Success
   - field: actor.session.issuer
-    not_contains: cdk-hnb659fds-cfn-exec-role
+    not_regex: '^arn:aws:iam::\d{12}:role/cdk-hnb659fds-cfn-exec-role-\d{12}-(us-west-2|us-east-1)$'
   - field: actor.session.issuer
-    not_contains: irone-canary
+    not_regex: '^arn:aws:iam::\d{12}:role/irone-canary-scheduler$'
 
 test_cases:
   - name: triggers on a trust policy change by an IAM user
@@ -79,6 +79,26 @@ test_cases:
     expected:
       triggered: false
       match_count: 0
+
+  - name: still fires for a look-alike canary role name
+    events:
+      - api.operation: UpdateAssumeRolePolicy
+        api.service.name: iam.amazonaws.com
+        status: Success
+        actor.session.issuer: arn:aws:iam::123456789012:role/evil-irone-canary-scheduler
+    expected:
+      triggered: true
+      match_count: 1
+
+  - name: still fires for a look-alike CDK role name
+    events:
+      - api.operation: UpdateAssumeRolePolicy
+        api.service.name: iam.amazonaws.com
+        status: Success
+        actor.session.issuer: arn:aws:iam::123456789012:role/cdk-hnb659fds-cfn-exec-role-backdoor
+    expected:
+      triggered: true
+      match_count: 1
 
   - name: ignores failed attempts
     events:

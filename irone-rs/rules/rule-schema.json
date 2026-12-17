@@ -152,10 +152,6 @@
             "type": "string",
             "description": "Substring match (pushdown)."
           },
-          "not_contains": {
-            "type": "string",
-            "description": "Exclusion by substring; values not containing this pass, and a missing field passes. Evaluated post-query in Rust (no pushdown)."
-          },
           "in": {
             "type": "array",
             "items": {"type": "string"},
@@ -164,15 +160,20 @@
           "regex": {
             "type": "string",
             "description": "Full regex match. Evaluated post-query in Rust (no pushdown)."
+          },
+          "not_regex": {
+            "type": "string",
+            "pattern": "^\\^.*\\$$",
+            "description": "Exclusion by regex; non-matching values pass, and a missing field passes. Must be anchored (^...$) so look-alike names cannot evade the rule. Evaluated post-query in Rust (no pushdown)."
           }
         },
         "oneOf": [
           {"required": ["equals"]},
           {"required": ["not_equals"]},
           {"required": ["contains"]},
-          {"required": ["not_contains"]},
           {"required": ["in"]},
-          {"required": ["regex"]}
+          {"required": ["regex"]},
+          {"required": ["not_regex"]}
         ]
       }
     },
