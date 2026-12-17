@@ -30,7 +30,7 @@ filters:
   - field: status
     equals: Success
   - field: actor.session.issuer
-    regex: '^arn:aws:iam::\d{12}:role/irone-canary-scheduler$'
+    regex: '^arn:aws:iam::651804262336:role/irone-canary-scheduler$'
 
 test_cases:
   - name: fires on the scheduler's trust policy rewrite
@@ -38,7 +38,7 @@ test_cases:
       - api.operation: UpdateAssumeRolePolicy
         api.service.name: iam.amazonaws.com
         status: Success
-        actor.session.issuer: arn:aws:iam::123456789012:role/irone-canary-scheduler
+        actor.session.issuer: arn:aws:iam::651804262336:role/irone-canary-scheduler
     expected:
       triggered: true
       match_count: 1

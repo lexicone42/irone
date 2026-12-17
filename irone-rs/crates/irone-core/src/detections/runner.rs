@@ -747,6 +747,16 @@ fn parse_filters(
             .get(yaml_key("not_regex"))
             .and_then(serde_yaml::Value::as_str)
         {
+            // An exclusion that is not anchored at both ends lets an attacker
+            // evade the rule by choosing a name that merely contains the
+            // excluded text. rule-schema.json says the same, but only editors
+            // read the schema — enforce it where rules are actually loaded.
+            if !(v.starts_with('^') && v.ends_with('$')) {
+                return Err(format!(
+                    "not_regex '{v}' for field '{field}' must be anchored with ^...$"
+                )
+                .into());
+            }
             let re =
                 Regex::new(v).map_err(|e| format!("Invalid not_regex '{v}' in filter: {e}"))?;
             FilterOp::NotRegex(re)
@@ -1046,6 +1056,24 @@ mod tests {
             .await;
         assert!(result.triggered);
         assert_eq!(result.match_count, 2); // Regex(".*Policy.*") matches 2 of 3
+    }
+
+    #[test]
+    fn parse_filters_rejects_unanchored_not_regex() {
+        let parse = |pattern: &str| {
+            let yaml =
+                format!("filters:\n  - field: actor.session.issuer\n    not_regex: '{pattern}'\n");
+            let map: serde_yaml::Mapping = serde_yaml::from_str(&yaml).unwrap();
+            parse_filters(&map)
+        };
+        assert!(parse("irone-canary").is_err(), "bare substring rejected");
+        assert!(
+            parse("^arn:aws:iam::.*irone-canary").is_err(),
+            "missing $ rejected"
+        );
+        assert!(parse("role/irone-canary$").is_err(), "missing ^ rejected");
+        let ok = parse("^arn:aws:iam::123456789012:role/irone-canary-scheduler$").unwrap();
+        assert!(matches!(ok[0].op, FilterOp::NotRegex(_)));
     }
 
     #[test]
