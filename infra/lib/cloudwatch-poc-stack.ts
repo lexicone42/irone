@@ -1,4 +1,5 @@
 import * as cdk from "aws-cdk-lib";
+import * as iam from "aws-cdk-lib/aws-iam";
 import * as observabilityadmin from "aws-cdk-lib/aws-observabilityadmin";
 import { Construct } from "constructs";
 
@@ -23,9 +24,11 @@ import { Construct } from "constructs";
  * touches it. Tear down with:
  *   IRONE_CW_POC=1 npx cdk destroy secdash-cloudwatch-poc
  *
- * Phase 2 (S3 Tables integration) is added once the data-source name/type that
- * CloudWatch assigns to this feed can be read back from the API rather than
- * guessed — AWS does not document the CloudTrail identifiers.
+ * Phase 2 exposes that feed as an Iceberg table via the CloudWatch -> S3 Tables
+ * integration (managed table bucket `aws-cloudwatch`, namespace `logs`). The
+ * data-source identifiers (aws_cloudtrail / management) were read back from
+ * ListAggregateLogGroupSummaries — AWS does not document them. The integration
+ * is free; S3 Tables retention follows the log group's 3-day retention.
  */
 export class CloudWatchPocStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props?: cdk.StackProps) {
@@ -61,5 +64,47 @@ export class CloudWatchPocStack extends cdk.Stack {
         { key: "purpose", value: "time-boxed-poc" },
       ],
     });
+
+    // ── Phase 2: S3 Tables (Iceberg) integration ──────────────────────
+    // The telemetry rule delivers to this log group (name observed after the
+    // phase 1 deploy; note: no leading slash).
+    const logGroupArn = `arn:${this.partition}:logs:${this.region}:${this.account}:log-group:aws/cloudtrail/managementevents`;
+    const logGroupArns = [logGroupArn, `${logGroupArn}:*`];
+
+    // Service role CloudWatch Logs assumes to write into the managed table
+    // bucket. Trust + permissions are scoped to the one log group, per
+    // https://docs.aws.amazon.com/AmazonCloudWatch/latest/logs/s3-tables-integration.html
+    const integrationRole = new iam.Role(this, "S3TablesIntegrationRole", {
+      description: "irone PoC: lets CloudWatch Logs write the CloudTrail feed into S3 Tables",
+      assumedBy: new iam.ServicePrincipal("logs.amazonaws.com", {
+        conditions: {
+          StringEquals: { "aws:SourceAccount": this.account },
+          ArnLike: { "aws:SourceArn": logGroupArns },
+        },
+      }),
+    });
+    integrationRole.addToPolicy(
+      new iam.PolicyStatement({
+        actions: ["logs:integrateWithS3Table"],
+        resources: logGroupArns,
+        conditions: { StringEquals: { "aws:ResourceAccount": this.account } },
+      }),
+    );
+
+    // Only the CloudTrail management feed — NOT "all data sources", which
+    // would also push the 33 unclassified log groups into S3 Tables.
+    const integration = new observabilityadmin.CfnS3TableIntegration(this, "S3TableIntegration", {
+      roleArn: integrationRole.roleArn,
+      encryption: { sseAlgorithm: "AES256" },
+      logSources: [{ name: "aws_cloudtrail", type: "management" }],
+      tags: [
+        { key: "project", value: "irone" },
+        { key: "purpose", value: "time-boxed-poc" },
+      ],
+    });
+    // Role policy must exist before CloudWatch tries to use the role.
+    integration.node.addDependency(integrationRole);
+
+    new cdk.CfnOutput(this, "IntegrationArn", { value: integration.attrArn });
   }
 }
