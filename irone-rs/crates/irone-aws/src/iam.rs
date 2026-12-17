@@ -396,7 +396,7 @@ mod tests {
 
         assert_eq!(props["admin_access"], json!(false));
         assert_eq!(props["mfa_devices"], json!(1));
-        assert!(props["iam_attached_policies"].as_array().unwrap().len() == 1);
+        assert_eq!(props["iam_attached_policies"].as_array().unwrap().len(), 1);
     }
 
     #[test]

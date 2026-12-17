@@ -1048,6 +1048,9 @@ mod tests {
         }
     }
 
+    // Test stubs return canned values synchronously; the trait is async, so the
+    // `async fn` is required by the signature, not a sign of a missing `.await`.
+    #[allow(clippy::unused_async_trait_impl)]
     impl SecurityLakeQueries for MockSL {
         async fn query_by_event_class(
             &self,

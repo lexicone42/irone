@@ -352,8 +352,7 @@ fn dominant_entity(counts: &HashMap<String, usize>) -> String {
     counts
         .iter()
         .max_by_key(|(_, count)| *count)
-        .map(|(entity, _)| entity.clone())
-        .unwrap_or_default()
+        .map_or_default(|(entity, _)| entity.clone())
 }
 
 /// Extract a timeline from a [`SecurityGraph`].

@@ -782,7 +782,7 @@ impl IcebergConnector {
             let futs: Vec<_> = chunk
                 .iter()
                 .map(|task| {
-                    let path = task.data_file_path.clone();
+                    let path = task.data_file_path().to_string();
                     let s3 = self.s3.clone();
                     async move {
                         let result = download_parquet_s3(&s3, &path).await;
@@ -1169,14 +1169,12 @@ impl SecurityLakeQueries for IcebergConnector {
         status: Option<&str>,
         limit: usize,
     ) -> Result<QueryResult, SecurityLakeError> {
-        let filter_vec: Vec<ColumnFilter> = status
-            .map(|s| {
-                vec![ColumnFilter::StringEquals {
-                    path: "status".into(),
-                    value: s.to_string(),
-                }]
-            })
-            .unwrap_or_default();
+        let filter_vec: Vec<ColumnFilter> = status.map_or_default(|s| {
+            vec![ColumnFilter::StringEquals {
+                path: "status".into(),
+                value: s.to_string(),
+            }]
+        });
         let filters = if filter_vec.is_empty() {
             None
         } else {
@@ -1262,14 +1260,12 @@ impl SecurityLakeQueries for IcebergConnector {
         severity: Option<&str>,
         limit: usize,
     ) -> Result<QueryResult, SecurityLakeError> {
-        let filter_vec: Vec<ColumnFilter> = severity
-            .map(|s| {
-                vec![ColumnFilter::StringEquals {
-                    path: "severity".into(),
-                    value: s.to_string(),
-                }]
-            })
-            .unwrap_or_default();
+        let filter_vec: Vec<ColumnFilter> = severity.map_or_default(|s| {
+            vec![ColumnFilter::StringEquals {
+                path: "severity".into(),
+                value: s.to_string(),
+            }]
+        });
         let filters = if filter_vec.is_empty() {
             None
         } else {
@@ -1306,8 +1302,7 @@ impl SecurityLakeQueries for IcebergConnector {
         for row in qr.rows() {
             let class_uid = row
                 .get("class_uid")
-                .map(std::string::ToString::to_string)
-                .unwrap_or_default();
+                .map_or_default(std::string::ToString::to_string);
             let class_name = row
                 .get("class_name")
                 .and_then(|v| v.as_str())

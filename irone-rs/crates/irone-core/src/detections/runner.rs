@@ -544,12 +544,11 @@ fn load_yaml_rules(
         let group_by = map
             .get(yaml_key("group_by"))
             .and_then(serde_yaml::Value::as_sequence)
-            .map(|seq| {
+            .map_or_default(|seq| {
                 seq.iter()
                     .filter_map(|v| v.as_str().map(String::from))
                     .collect()
-            })
-            .unwrap_or_default();
+            });
 
         if let Some(ec_str) = event_class_str {
             // OCSF-native rule
@@ -610,12 +609,11 @@ fn parse_metadata(
     let get_str_vec = |key: &str| -> Vec<String> {
         map.get(yaml_key(key))
             .and_then(serde_yaml::Value::as_sequence)
-            .map(|seq| {
+            .map_or_default(|seq| {
                 seq.iter()
                     .filter_map(|v| v.as_str().map(String::from))
                     .collect()
             })
-            .unwrap_or_default()
     };
 
     let id = get_str("id");
@@ -801,6 +799,9 @@ mod tests {
         result: QueryResult,
     }
 
+    // Test stubs return canned values synchronously; the trait is async, so the
+    // `async fn` is required by the signature, not a sign of a missing `.await`.
+    #[allow(clippy::unused_async_trait_impl)]
     impl DataConnector for MockConnector {
         async fn query(
             &self,
@@ -825,6 +826,9 @@ mod tests {
         }
     }
 
+    // Test stubs return canned values synchronously; the trait is async, so the
+    // `async fn` is required by the signature, not a sign of a missing `.await`.
+    #[allow(clippy::unused_async_trait_impl)]
     impl SecurityLakeQueries for MockConnector {
         async fn query_by_event_class(
             &self,
@@ -1158,6 +1162,9 @@ mod tests {
         calls: std::sync::atomic::AtomicUsize,
     }
 
+    // Test stubs return canned values synchronously; the trait is async, so the
+    // `async fn` is required by the signature, not a sign of a missing `.await`.
+    #[allow(clippy::unused_async_trait_impl)]
     impl DataConnector for CountingConnector {
         async fn query(
             &self,
@@ -1182,6 +1189,9 @@ mod tests {
         }
     }
 
+    // Test stubs return canned values synchronously; the trait is async, so the
+    // `async fn` is required by the signature, not a sign of a missing `.await`.
+    #[allow(clippy::unused_async_trait_impl)]
     impl SecurityLakeQueries for CountingConnector {
         async fn query_by_event_class(
             &self,

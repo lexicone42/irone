@@ -77,8 +77,8 @@ csv = "1.3"
 # arrow/parquet must track iceberg's generation (0.10.x pins arrow 58 /
 # parquet 58) — otherwise two arrow and two parquet generations link into
 # every Lambda binary.
-iceberg = "0.10"
-iceberg-catalog-glue = "0.10"
+iceberg = "0.11"
+iceberg-catalog-glue = "0.11"
 arrow-array = "58"
 arrow-schema = "58"
 arrow-cast = "58"
@@ -112,3 +112,7 @@ module_name_repetitions = "allow"
 must_use_candidate = "allow"
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"
+# New in Rust 1.100 clippy. Prefers assert_eq!(x, []) over assert!(x.is_empty())
+# for better failure output; worthwhile, but 16 mechanical rewrites across Vec,
+# map and column types (empty-array inference) belong in their own change.
+assert_is_empty = "allow"

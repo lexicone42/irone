@@ -72,8 +72,7 @@ impl AthenaConnector {
                 .query_execution()
                 .and_then(|qe| qe.status())
                 .and_then(|s| s.state())
-                .map(|s| s.as_str().to_string())
-                .unwrap_or_default();
+                .map_or_default(|s| s.as_str().to_string());
 
             match status.as_str() {
                 "SUCCEEDED" => return Ok(()),

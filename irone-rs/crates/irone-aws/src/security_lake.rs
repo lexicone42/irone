@@ -203,14 +203,12 @@ impl SecurityLakeQueries for SecurityLakeConnector {
         status: Option<&str>,
         limit: usize,
     ) -> Result<QueryResult, SecurityLakeError> {
-        let filter_vec: Vec<ColumnFilter> = status
-            .map(|s| {
-                vec![ColumnFilter::StringEquals {
-                    path: "status".into(),
-                    value: s.to_string(),
-                }]
-            })
-            .unwrap_or_default();
+        let filter_vec: Vec<ColumnFilter> = status.map_or_default(|s| {
+            vec![ColumnFilter::StringEquals {
+                path: "status".into(),
+                value: s.to_string(),
+            }]
+        });
         let filters = if filter_vec.is_empty() {
             None
         } else {
@@ -296,14 +294,12 @@ impl SecurityLakeQueries for SecurityLakeConnector {
         severity: Option<&str>,
         limit: usize,
     ) -> Result<QueryResult, SecurityLakeError> {
-        let filter_vec: Vec<ColumnFilter> = severity
-            .map(|s| {
-                vec![ColumnFilter::StringEquals {
-                    path: "severity".into(),
-                    value: s.to_string(),
-                }]
-            })
-            .unwrap_or_default();
+        let filter_vec: Vec<ColumnFilter> = severity.map_or_default(|s| {
+            vec![ColumnFilter::StringEquals {
+                path: "severity".into(),
+                value: s.to_string(),
+            }]
+        });
         let filters = if filter_vec.is_empty() {
             None
         } else {
