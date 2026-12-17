@@ -7,6 +7,7 @@
 #   ./scripts/deploy_rust_lambda.sh health        # deploy only irone-health-checker
 #   ./scripts/deploy_rust_lambda.sh worker        # deploy only irone-worker
 #   ./scripts/deploy_rust_lambda.sh alerting       # deploy only irone-alerting
+#   ./scripts/deploy_rust_lambda.sh forwarder      # deploy only irone-forwarder
 #   ./scripts/deploy_rust_lambda.sh web worker    # deploy web + worker
 #   ./scripts/deploy_rust_lambda.sh --skip-build  # reuse existing zips
 #
@@ -29,6 +30,7 @@ DEPLOY_WEB=false
 DEPLOY_HEALTH=false
 DEPLOY_WORKER=false
 DEPLOY_ALERTING=false
+DEPLOY_FORWARDER=false
 TARGET_SPECIFIED=false
 
 for arg in "$@"; do
@@ -38,6 +40,7 @@ for arg in "$@"; do
         health) DEPLOY_HEALTH=true; TARGET_SPECIFIED=true ;;
         worker) DEPLOY_WORKER=true; TARGET_SPECIFIED=true ;;
         alerting) DEPLOY_ALERTING=true; TARGET_SPECIFIED=true ;;
+        forwarder) DEPLOY_FORWARDER=true; TARGET_SPECIFIED=true ;;
         --help|-h)
             head -16 "$0" | tail -14
             exit 0
@@ -52,6 +55,7 @@ if [[ "$TARGET_SPECIFIED" == false ]]; then
     DEPLOY_HEALTH=true
     DEPLOY_WORKER=true
     DEPLOY_ALERTING=true
+    DEPLOY_FORWARDER=true
 fi
 
 # --- Auto-detect Lambda function names ---
@@ -117,6 +121,23 @@ if [[ "$DEPLOY_ALERTING" == true && -z "${SECDASH_ALERTING_LAMBDA_NAME:-}" ]]; t
     fi
 fi
 
+if [[ "$DEPLOY_FORWARDER" == true && -z "${SECDASH_FORWARDER_LAMBDA_NAME:-}" ]]; then
+    echo "Detecting forwarder Lambda function name..."
+    SECDASH_FORWARDER_LAMBDA_NAME=$(
+        aws lambda list-functions --region "$REGION" \
+            --query "Functions[?starts_with(FunctionName, 'secdash-forwarder')].FunctionName" \
+            --output text 2>/dev/null | head -1
+    )
+    if [[ -z "$SECDASH_FORWARDER_LAMBDA_NAME" ]]; then
+        # Expected until the first `cdk deploy secdash-alerting` creates it;
+        # CDK ships the forwarder's code itself on that first deploy.
+        echo "WARNING: No 'secdash-forwarder' Lambda yet — skipping (run cdk deploy first)."
+        DEPLOY_FORWARDER=false
+    else
+        echo "  Found: $SECDASH_FORWARDER_LAMBDA_NAME"
+    fi
+fi
+
 # --- Auto-detect S3 bucket ---
 # Reads SECDASH_REPORT_BUCKET from whichever Lambda is being deployed.
 # The fallback chain must include every supported deploy target so that
@@ -169,6 +190,7 @@ WEB_ZIP="$IRONE_RS_DIR/target/lambda/irone-web/bootstrap.zip"
 HEALTH_ZIP="$IRONE_RS_DIR/target/lambda/irone-health-checker/bootstrap.zip"
 WORKER_ZIP="$IRONE_RS_DIR/target/lambda/irone-worker/bootstrap.zip"
 ALERTING_ZIP="$IRONE_RS_DIR/target/lambda/irone-alerting/bootstrap.zip"
+FORWARDER_ZIP="$IRONE_RS_DIR/target/lambda/irone-forwarder/bootstrap.zip"
 
 # --- Bundle Cedar policies into irone-web zip ---
 CEDAR_SRC="$PROJECT_ROOT/../l42cognitopasskey/rust/cedar"
@@ -287,6 +309,12 @@ if [[ "$DEPLOY_ALERTING" == true ]]; then
     deploy_lambda "$SECDASH_ALERTING_LAMBDA_NAME" "$ALERTING_ZIP" "${S3_KEY_PREFIX}irone-alerting.zip"
 fi
 
+if [[ "$DEPLOY_FORWARDER" == true ]]; then
+    echo ""
+    echo "Deploying irone-forwarder..."
+    deploy_lambda "$SECDASH_FORWARDER_LAMBDA_NAME" "$FORWARDER_ZIP" "${S3_KEY_PREFIX}irone-forwarder.zip"
+fi
+
 echo ""
 echo "Deploy complete."
 if [[ "$DEPLOY_WEB" == true ]]; then
@@ -301,4 +329,7 @@ if [[ "$DEPLOY_WORKER" == true ]]; then
 fi
 if [[ "$DEPLOY_ALERTING" == true ]]; then
     echo "  irone-alerting:       $SECDASH_ALERTING_LAMBDA_NAME"
+fi
+if [[ "$DEPLOY_FORWARDER" == true ]]; then
+    echo "  irone-forwarder:      $SECDASH_FORWARDER_LAMBDA_NAME"
 fi
