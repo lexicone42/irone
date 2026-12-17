@@ -146,6 +146,7 @@ async fn run_detections(sdk_config: &aws_config::SdkConfig) -> Result<AlertResul
 
     let triggered_results: Vec<&DetectionResult> = results.iter().filter(|r| r.triggered).collect();
     let triggered_count = triggered_results.len();
+    let synthetic_canaries = synthetic_canary_count(&triggered_results);
 
     tracing::info!(
         rules_checked,
@@ -154,11 +155,13 @@ async fn run_detections(sdk_config: &aws_config::SdkConfig) -> Result<AlertResul
         "multi-source detection run complete"
     );
 
-    // Four undimensioned metrics ≈ $1.20/mo. Everything else is a free
-    // searchable property. DetectionsTriggered is the one that makes irone's
-    // silence legible: a flat zero line is the signal a canary would break.
+    // Five undimensioned metrics ≈ $1.50/mo. Everything else is a free
+    // searchable property. DetectionsTriggered makes irone's silence legible;
+    // SyntheticCanaryDetections is what breaks that silence on purpose — the
+    // irone-synthetic-canary-missing alarm fires when it reads zero for a day.
     MetricDocument::new()
         .count("DetectionsTriggered", triggered_count)
+        .count("SyntheticCanaryDetections", synthetic_canaries)
         .count("RulesChecked", rules_checked)
         .count("SourcesScanned", sources_to_scan.len())
         .duration_ms("RunDurationMs", run_start.elapsed())
@@ -184,6 +187,11 @@ async fn run_detections(sdk_config: &aws_config::SdkConfig) -> Result<AlertResul
     let mut investigations_created = 0;
 
     for result in &triggered_results {
+        // Canaries prove the pipeline works; they are measured via the
+        // SyntheticCanaryDetections metric above, never paged or investigated.
+        if is_canary(result) {
+            continue;
+        }
         let alert = build_alert(result);
 
         // Route by severity: critical goes to both topics
@@ -415,6 +423,23 @@ async fn persist_detection_runs(
 }
 
 /// Build a `SecurityAlert` from a triggered `DetectionResult`.
+/// Rules tagged `canary` exist to exercise the pipeline, not to report threats.
+fn is_canary(result: &DetectionResult) -> bool {
+    result.tags.iter().any(|t| t == "canary")
+}
+
+/// Count triggered rules driven by synthetic activity (tag `synthetic`).
+///
+/// Ambient canaries such as canary-sts-identity fire on organic traffic, so
+/// they would keep this metric non-zero even if the synthetic path broke —
+/// only `synthetic`-tagged rules count.
+fn synthetic_canary_count(triggered: &[&DetectionResult]) -> usize {
+    triggered
+        .iter()
+        .filter(|r| r.triggered && r.tags.iter().any(|t| t == "synthetic"))
+        .count()
+}
+
 fn build_alert(result: &DetectionResult) -> SecurityAlert {
     let alert_dict = result.to_alert_dict();
     let details = alert_dict
@@ -599,7 +624,7 @@ mod tests {
     use irone_core::detections::{DetectionResult, Severity};
     use irone_core::notifications::SecurityAlert;
 
-    use super::build_alert;
+    use super::{build_alert, is_canary, synthetic_canary_count};
 
     fn sample_result(severity: Severity, triggered: bool) -> DetectionResult {
         DetectionResult {
@@ -616,6 +641,28 @@ mod tests {
             mitre_attack: Vec::new(),
             tags: Vec::new(),
         }
+    }
+
+    fn tagged(tags: &[&str]) -> DetectionResult {
+        let mut r = sample_result(Severity::Low, true);
+        r.tags = tags.iter().map(|t| (*t).to_string()).collect();
+        r
+    }
+
+    #[test]
+    fn canary_tag_marks_canary() {
+        assert!(is_canary(&tagged(&["canary", "testing"])));
+        assert!(is_canary(&tagged(&["canary", "synthetic"])));
+        assert!(!is_canary(&tagged(&["iam", "persistence"])));
+    }
+
+    #[test]
+    fn only_synthetic_canaries_are_counted() {
+        let ambient = tagged(&["canary", "testing"]);
+        let synthetic = tagged(&["canary", "synthetic"]);
+        let real = tagged(&["iam"]);
+        assert_eq!(synthetic_canary_count(&[&ambient, &real]), 0);
+        assert_eq!(synthetic_canary_count(&[&ambient, &synthetic, &real]), 1);
     }
 
     #[test]

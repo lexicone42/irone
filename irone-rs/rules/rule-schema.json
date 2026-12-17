@@ -160,6 +160,11 @@
           "regex": {
             "type": "string",
             "description": "Full regex match. Evaluated post-query in Rust (no pushdown)."
+          },
+          "not_regex": {
+            "type": "string",
+            "pattern": "^\\^.*\\$$",
+            "description": "Exclusion by regex; non-matching values pass, and a missing field passes. Must be anchored (^...$) so look-alike names cannot evade the rule. Evaluated post-query in Rust (no pushdown)."
           }
         },
         "oneOf": [
@@ -167,7 +172,8 @@
           {"required": ["not_equals"]},
           {"required": ["contains"]},
           {"required": ["in"]},
-          {"required": ["regex"]}
+          {"required": ["regex"]},
+          {"required": ["not_regex"]}
         ]
       }
     },

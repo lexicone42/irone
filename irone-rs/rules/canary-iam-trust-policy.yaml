@@ -1,0 +1,64 @@
+id: canary-iam-trust-policy
+name: "Canary: Synthetic IAM Trust Policy Update"
+description: >
+  End-to-end canary for the IAM detection path. An EventBridge Scheduler
+  schedule (role irone-canary-scheduler) rewrites the trust policy of a
+  permissionless role (irone-canary-target) every 6 hours with an identical
+  document. Unlike canary-sts-identity, which fires on ambient traffic, this
+  proves that a real attack-technique event travels CloudTrail -> Security
+  Lake -> irone and matches. If this rule stops firing, IAM detections are
+  blind: the alerting Lambda emits SyntheticCanaryDetections and an alarm
+  fires when it reads zero for a day. Canary-tagged rules never page or
+  open investigations.
+author: irone contributors
+severity: low
+event_class: api_activity
+limit: 100
+threshold: 1
+tags:
+  - canary
+  - synthetic
+mitre_attack: []
+references: []
+data_sources:
+  - cloudtrail
+filters:
+  - field: api.operation
+    equals: UpdateAssumeRolePolicy
+  - field: api.service.name
+    equals: iam.amazonaws.com
+  - field: status
+    equals: Success
+  - field: actor.session.issuer
+    regex: '^arn:aws:iam::651804262336:role/irone-canary-scheduler$'
+
+test_cases:
+  - name: fires on the scheduler's trust policy rewrite
+    events:
+      - api.operation: UpdateAssumeRolePolicy
+        api.service.name: iam.amazonaws.com
+        status: Success
+        actor.session.issuer: arn:aws:iam::651804262336:role/irone-canary-scheduler
+    expected:
+      triggered: true
+      match_count: 1
+
+  - name: does not count a look-alike role as the canary
+    events:
+      - api.operation: UpdateAssumeRolePolicy
+        api.service.name: iam.amazonaws.com
+        status: Success
+        actor.session.issuer: arn:aws:iam::123456789012:role/attacker-irone-canary-scheduler
+    expected:
+      triggered: false
+      match_count: 0
+
+  - name: does not fire on someone else's trust policy change
+    events:
+      - api.operation: UpdateAssumeRolePolicy
+        api.service.name: iam.amazonaws.com
+        status: Success
+        actor.session.issuer: arn:aws:iam::123456789012:role/attacker
+    expected:
+      triggered: false
+      match_count: 0

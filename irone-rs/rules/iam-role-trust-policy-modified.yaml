@@ -1,0 +1,130 @@
+id: detect-iam-role-trust-policy-modified
+name: IAM Role Trust Policy Modified
+description: >
+  Detects changes to an existing IAM role's trust policy (UpdateAssumeRolePolicy).
+  Adding an external principal to a role that already holds permissions is a
+  quieter persistence and escalation path than creating a new role or user:
+  alerts that watch CreateRole/CreateUser never see it. AWS added this to its
+  Threat Technique Catalog under T1098.003 in March 2026. Trust policies change
+  rarely outside infrastructure-as-code, so every change outside the CDK deploy
+  role is worth a look. The synthetic canary (canary-iam-trust-policy) is
+  excluded here and tracked by its own rule.
+author: irone contributors
+severity: high
+event_class: api_activity
+limit: 1000
+threshold: 1
+tags:
+  - iam
+  - persistence
+  - privilege-escalation
+mitre_attack:
+  - T1098.003
+  - T1078.004
+references:
+  - https://attack.mitre.org/techniques/T1098/003/
+  - https://aws.amazon.com/blogs/security/what-the-march-2026-threat-technique-catalog-update-means-for-your-aws-environment/
+  - https://hackingthe.cloud/aws/exploitation/iam_privilege_escalation/
+data_sources:
+  - cloudtrail
+filters:
+  - field: api.operation
+    equals: UpdateAssumeRolePolicy
+  - field: api.service.name
+    equals: iam.amazonaws.com
+  - field: status
+    equals: Success
+  - field: actor.session.issuer
+    not_regex: '^arn:aws:iam::651804262336:role/cdk-hnb659fds-cfn-exec-role-651804262336-(us-west-2|us-east-1)$'
+  - field: actor.session.issuer
+    not_regex: '^arn:aws:iam::651804262336:role/irone-canary-scheduler$'
+
+test_cases:
+  - name: triggers on a trust policy change by an IAM user
+    events:
+      - api.operation: UpdateAssumeRolePolicy
+        api.service.name: iam.amazonaws.com
+        status: Success
+        actor.user.type: IAMUser
+    expected:
+      triggered: true
+      match_count: 1
+
+  - name: triggers on a trust policy change from an unexpected assumed role
+    events:
+      - api.operation: UpdateAssumeRolePolicy
+        api.service.name: iam.amazonaws.com
+        status: Success
+        actor.session.issuer: arn:aws:iam::123456789012:role/ci-runner
+    expected:
+      triggered: true
+      match_count: 1
+
+  - name: ignores CDK deployments
+    events:
+      - api.operation: UpdateAssumeRolePolicy
+        api.service.name: iam.amazonaws.com
+        status: Success
+        actor.session.issuer: arn:aws:iam::651804262336:role/cdk-hnb659fds-cfn-exec-role-651804262336-us-west-2
+    expected:
+      triggered: false
+      match_count: 0
+
+  - name: ignores the synthetic canary
+    events:
+      - api.operation: UpdateAssumeRolePolicy
+        api.service.name: iam.amazonaws.com
+        status: Success
+        actor.session.issuer: arn:aws:iam::651804262336:role/irone-canary-scheduler
+    expected:
+      triggered: false
+      match_count: 0
+
+  - name: still fires for a look-alike canary role name
+    events:
+      - api.operation: UpdateAssumeRolePolicy
+        api.service.name: iam.amazonaws.com
+        status: Success
+        actor.session.issuer: arn:aws:iam::123456789012:role/evil-irone-canary-scheduler
+    expected:
+      triggered: true
+      match_count: 1
+
+  - name: still fires for a look-alike CDK role name
+    events:
+      - api.operation: UpdateAssumeRolePolicy
+        api.service.name: iam.amazonaws.com
+        status: Success
+        actor.session.issuer: arn:aws:iam::123456789012:role/cdk-hnb659fds-cfn-exec-role-backdoor
+    expected:
+      triggered: true
+      match_count: 1
+
+  - name: still fires for a CDK-shaped role carrying a foreign account ID
+    events:
+      - api.operation: UpdateAssumeRolePolicy
+        api.service.name: iam.amazonaws.com
+        status: Success
+        actor.session.issuer: arn:aws:iam::651804262336:role/cdk-hnb659fds-cfn-exec-role-111111111111-us-west-2
+    expected:
+      triggered: true
+      match_count: 1
+
+  - name: still fires for a canary-named role in another account
+    events:
+      - api.operation: UpdateAssumeRolePolicy
+        api.service.name: iam.amazonaws.com
+        status: Success
+        actor.session.issuer: arn:aws:iam::111111111111:role/irone-canary-scheduler
+    expected:
+      triggered: true
+      match_count: 1
+
+  - name: ignores failed attempts
+    events:
+      - api.operation: UpdateAssumeRolePolicy
+        api.service.name: iam.amazonaws.com
+        status: Failure
+    expected:
+      triggered: false
+      match_count: 0

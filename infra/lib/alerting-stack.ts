@@ -4,6 +4,7 @@ import * as cwActions from "aws-cdk-lib/aws-cloudwatch-actions";
 import * as events from "aws-cdk-lib/aws-events";
 import * as targets from "aws-cdk-lib/aws-events-targets";
 import * as iam from "aws-cdk-lib/aws-iam";
+import * as scheduler from "aws-cdk-lib/aws-scheduler";
 import * as eventSources from "aws-cdk-lib/aws-lambda-event-sources";
 import * as sns from "aws-cdk-lib/aws-sns";
 import * as sqs from "aws-cdk-lib/aws-sqs";
@@ -396,6 +397,94 @@ export class AlertingStack extends cdk.Stack {
     });
     fallbackAlarm.addAlarmAction(alarmAction);
     fallbackAlarm.addOkAction(alarmAction);
+
+    // --- Synthetic canary: prove the IAM detection path end to end ---
+    //
+    // Every 6h, EventBridge Scheduler calls iam:UpdateAssumeRolePolicy on a
+    // permissionless role, rewriting its trust policy with the SAME document.
+    // That emits a real attack-technique event (T1098.003) that must travel
+    // CloudTrail (us-east-1, IAM is global) -> Security Lake -> irone and match
+    // rules/canary-iam-trust-policy.yaml. No Lambda, no code: Scheduler's
+    // universal target calls the IAM API directly.
+    //
+    // Both role names are load-bearing: the canary rule matches on
+    // "irone-canary-scheduler" and the real trust-policy rule excludes
+    // "irone-canary". Rename them together or not at all.
+    const canaryTrustPolicy = {
+      Version: "2012-10-17",
+      Statement: [
+        {
+          Effect: "Allow",
+          Principal: { Service: "lambda.amazonaws.com" },
+          Action: "sts:AssumeRole",
+          Condition: { StringEquals: { "aws:SourceAccount": this.account } },
+        },
+      ],
+    };
+    // No policies attached: assuming this role grants nothing. It exists only
+    // so its trust policy can be rewritten.
+    const canaryTarget = new iam.CfnRole(this, "CanaryTargetRole", {
+      roleName: "irone-canary-target",
+      description: "irone synthetic canary: permissionless role whose trust policy is rewritten every 6h",
+      assumeRolePolicyDocument: canaryTrustPolicy,
+    });
+    const canaryTargetArn = `arn:${this.partition}:iam::${this.account}:role/irone-canary-target`;
+
+    const canarySchedulerRole = new iam.Role(this, "CanarySchedulerRole", {
+      roleName: "irone-canary-scheduler",
+      description: "irone synthetic canary: lets EventBridge Scheduler rewrite irone-canary-target's trust policy",
+      assumedBy: new iam.ServicePrincipal("scheduler.amazonaws.com", {
+        conditions: { StringEquals: { "aws:SourceAccount": this.account } },
+      }),
+    });
+    canarySchedulerRole.addToPolicy(
+      new iam.PolicyStatement({
+        actions: ["iam:UpdateAssumeRolePolicy"],
+        resources: [canaryTargetArn],
+      }),
+    );
+
+    const canarySchedule = new scheduler.CfnSchedule(this, "CanaryTrustPolicySchedule", {
+      name: "irone-canary-trust-policy",
+      description: "irone synthetic canary: rewrite irone-canary-target's trust policy (unchanged) every 6h",
+      // :05 past the hour so the event lands early in an hourly detection window.
+      scheduleExpression: "cron(5 0/6 * * ? *)",
+      scheduleExpressionTimezone: "UTC",
+      flexibleTimeWindow: { mode: "OFF" },
+      target: {
+        arn: "arn:aws:scheduler:::aws-sdk:iam:updateAssumeRolePolicy",
+        roleArn: canarySchedulerRole.roleArn,
+        input: JSON.stringify({
+          RoleName: "irone-canary-target",
+          PolicyDocument: JSON.stringify(canaryTrustPolicy),
+        }),
+        retryPolicy: { maximumRetryAttempts: 2 },
+      },
+    });
+    canarySchedule.addDependency(canaryTarget);
+    canarySchedule.node.addDependency(canarySchedulerRole);
+
+    // The canary fires 4x/day; zero in 24h means the IAM detection path is
+    // blind (no Security Lake rollup of us-east-1, ingestion lag beyond the
+    // hourly lookback, a broken rule, or a dead schedule). Missing data is
+    // the broken state, so it breaches.
+    const canaryAlarm = new cloudwatch.Alarm(this, "SyntheticCanaryMissingAlarm", {
+      alarmName: "irone-synthetic-canary-missing",
+      alarmDescription:
+        "irone: canary-iam-trust-policy did not fire in 24h (expected ~4). IAM detections are blind.",
+      metric: new cloudwatch.Metric({
+        namespace: "irone",
+        metricName: "SyntheticCanaryDetections",
+        period: cdk.Duration.days(1),
+        statistic: "Sum",
+      }),
+      threshold: 1,
+      evaluationPeriods: 1,
+      comparisonOperator: cloudwatch.ComparisonOperator.LESS_THAN_THRESHOLD,
+      treatMissingData: cloudwatch.TreatMissingData.BREACHING,
+    });
+    canaryAlarm.addAlarmAction(alarmAction);
+    canaryAlarm.addOkAction(alarmAction);
 
     const dlqAlarm = new cloudwatch.Alarm(this, "AlertingDlqAlarm", {
       alarmName: "irone-alerting-dlq-not-empty",

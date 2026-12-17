@@ -1,0 +1,66 @@
+id: detect-lambda-resource-policy-added
+name: Lambda Resource Policy Permission Added
+description: >
+  Detects lambda:AddPermission outside the CDK deploy role. A resource-based
+  policy statement can let another account or a public principal invoke a
+  function, turning an over-privileged function into a cross-account
+  backdoor that survives credential rotation. CDK adds permissions on every
+  deploy that wires API Gateway or EventBridge, so the deploy role is excluded.
+author: irone contributors
+severity: high
+event_class: api_activity
+limit: 1000
+threshold: 1
+tags:
+  - lambda
+  - persistence
+mitre_attack:
+  - T1098
+  - T1546
+references:
+  - https://hackingthe.cloud/aws/post_exploitation/lambda_persistence/
+  - https://docs.aws.amazon.com/lambda/latest/dg/access-control-resource-based.html
+data_sources:
+  - cloudtrail
+filters:
+  - field: api.operation
+    in:
+      - AddPermission20150331v2
+      - AddPermission
+  - field: api.service.name
+    equals: lambda.amazonaws.com
+  - field: status
+    equals: Success
+  - field: actor.session.issuer
+    not_regex: '^arn:aws:iam::651804262336:role/cdk-hnb659fds-cfn-exec-role-651804262336-(us-west-2|us-east-1)$'
+
+test_cases:
+  - name: triggers on AddPermission by an unexpected role
+    events:
+      - api.operation: AddPermission20150331v2
+        api.service.name: lambda.amazonaws.com
+        status: Success
+        actor.session.issuer: arn:aws:iam::123456789012:role/attacker
+    expected:
+      triggered: true
+      match_count: 1
+
+  - name: still fires for a CDK-shaped role carrying a foreign account ID
+    events:
+      - api.operation: AddPermission20150331v2
+        api.service.name: lambda.amazonaws.com
+        status: Success
+        actor.session.issuer: arn:aws:iam::651804262336:role/cdk-hnb659fds-cfn-exec-role-111111111111-us-west-2
+    expected:
+      triggered: true
+      match_count: 1
+
+  - name: ignores CDK deployments
+    events:
+      - api.operation: AddPermission20150331v2
+        api.service.name: lambda.amazonaws.com
+        status: Success
+        actor.session.issuer: arn:aws:iam::651804262336:role/cdk-hnb659fds-cfn-exec-role-651804262336-us-west-2
+    expected:
+      triggered: false
+      match_count: 0

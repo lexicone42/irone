@@ -200,6 +200,12 @@ pub enum FilterOp {
     Equals(String),
     NotEquals(String),
     Contains(String),
+    /// Exclusion by regex. Like `NotEquals`, a missing field passes. Rules use
+    /// it to carve out known actors without embedding account IDs, e.g.
+    /// `^arn:aws:iam::\d{12}:role/irone-canary-scheduler$`. Always anchor the
+    /// pattern: an unanchored or substring exclusion lets an attacker evade
+    /// the rule by naming their own role to contain the excluded string.
+    NotRegex(Regex),
     In(Vec<String>),
     Regex(Regex),
 }
@@ -214,6 +220,7 @@ impl FieldFilter {
             FilterOp::Equals(expected) => str_val.is_some_and(|s| s == expected),
             FilterOp::NotEquals(expected) => str_val.is_none_or(|s| s != expected),
             FilterOp::Contains(needle) => str_val.is_some_and(|s| s.contains(needle.as_str())),
+            FilterOp::NotRegex(re) => str_val.is_none_or(|s| !re.is_match(s)),
             FilterOp::In(values) => str_val.is_some_and(|s| values.iter().any(|v| v == s)),
             FilterOp::Regex(re) => str_val.is_some_and(|s| re.is_match(s)),
         }
@@ -721,6 +728,33 @@ mod tests {
     }
 
     #[test]
+    fn field_filter_not_regex_excludes_only_the_exact_role() {
+        let f = FieldFilter {
+            field: "actor.session.issuer".into(),
+            op: FilterOp::NotRegex(
+                Regex::new(r"^arn:aws:iam::\d{12}:role/irone-canary-scheduler$").unwrap(),
+            ),
+        };
+        let canary = json_row!("actor.session.issuer" => "arn:aws:iam::123456789012:role/irone-canary-scheduler");
+        let lookalike = json_row!("actor.session.issuer" => "arn:aws:iam::123456789012:role/evil-irone-canary-scheduler");
+        let pathed = json_row!("actor.session.issuer" => "arn:aws:iam::123456789012:role/x/irone-canary-scheduler");
+        let missing = json_row!("api.operation" => "UpdateAssumeRolePolicy");
+        assert!(
+            !f.matches(&canary),
+            "the exact excluded role must not match"
+        );
+        assert!(
+            f.matches(&lookalike),
+            "a role merely containing the name still matches"
+        );
+        assert!(f.matches(&pathed), "a pathed lookalike still matches");
+        assert!(
+            f.matches(&missing),
+            "a missing field passes, mirroring not_equals"
+        );
+    }
+
+    #[test]
     fn field_filter_regex() {
         let filter = FieldFilter {
             field: "user".into(),
@@ -1078,6 +1112,8 @@ threshold: 1
                 Just("GE".to_string())
             ])
             .prop_map(FilterOp::Contains),
+            (prop_oneof![Just("^alice$"), Just("^b"), Just("ok$")])
+                .prop_map(|p| FilterOp::NotRegex(Regex::new(p).unwrap())),
         ];
         (field, op).prop_map(|(field, op)| FieldFilter { field, op })
     }
