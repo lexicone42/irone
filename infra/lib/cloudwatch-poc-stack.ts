@@ -1,5 +1,6 @@
 import * as cdk from "aws-cdk-lib";
 import * as iam from "aws-cdk-lib/aws-iam";
+import * as logs from "aws-cdk-lib/aws-logs";
 import * as observabilityadmin from "aws-cdk-lib/aws-observabilityadmin";
 import { Construct } from "constructs";
 
@@ -106,5 +107,17 @@ export class CloudWatchPocStack extends cdk.Stack {
     integration.node.addDependency(integrationRole);
 
     new cdk.CfnOutput(this, "IntegrationArn", { value: integration.attrArn });
+
+    // ── Phase 2b: CloudTrail -> OCSF at ingest ───────────────────────
+    // Phase 2 produced a typed but RAW CloudTrail table (eventName,
+    // userIdentity struct…), not OCSF. Test whether a parseToOCSF transformer
+    // on the log group changes what lands in S3 Tables. OCSF 1.1 matches
+    // Security Lake's v2 sources, which irone's rules are written against.
+    new logs.CfnTransformer(this, "CloudTrailToOcsf", {
+      logGroupIdentifier: "aws/cloudtrail/managementevents",
+      transformerConfig: [
+        { parseToOcsf: { eventSource: "CloudTrail", ocsfVersion: "V1.1" } },
+      ],
+    });
   }
 }
