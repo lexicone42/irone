@@ -108,8 +108,11 @@ impl DataCatalog {
 
     /// Load well-known Security Lake sources for a given database.
     ///
-    /// Registers the 5 standard Security Lake tables without needing
-    /// a catalog file.
+    /// Registers the standard Security Lake tables without needing a
+    /// catalog file. Source names must match the `data_sources` values
+    /// used in rule YAML — a mismatch silently causes rules to be filtered
+    /// out in `DetectionRunner::run_all`, which is a very hard bug to see.
+    /// See `catalog_matches_rule_data_sources` test for the enforcement.
     pub fn register_security_lake_sources(&mut self, database: &str, region: &str) {
         let tables = [
             (
@@ -118,14 +121,14 @@ impl DataCatalog {
                 "CloudTrail management events",
             ),
             (
-                "vpc-flow",
+                "vpc-flow-logs",
                 "amazon_security_lake_table_{region}_vpc_flow_2_0",
                 "VPC Flow Logs",
             ),
             (
-                "route53",
+                "route53-resolver",
                 "amazon_security_lake_table_{region}_route53_2_0",
-                "Route 53 DNS resolver logs",
+                "Route 53 Resolver DNS query logs",
             ),
             (
                 "security-hub",
@@ -136,6 +139,11 @@ impl DataCatalog {
                 "lambda-execution",
                 "amazon_security_lake_table_{region}_lambda_execution_2_0",
                 "Lambda execution logs",
+            ),
+            (
+                "eks-audit",
+                "amazon_security_lake_table_{region}_eks_audit_2_0",
+                "EKS audit logs",
             ),
         ];
 
@@ -245,11 +253,26 @@ mod tests {
     fn register_security_lake_sources() {
         let mut catalog = DataCatalog::new();
         catalog.register_security_lake_sources("my_sl_db", "us-west-2");
-        assert_eq!(catalog.len(), 5);
+        assert_eq!(catalog.len(), 6);
 
         let ct = catalog.get_source("cloudtrail").unwrap();
         assert_eq!(ct.source_type, DataSourceType::SecurityLake);
         assert_eq!(ct.database.as_deref(), Some("my_sl_db"));
         assert!(ct.table.as_deref().unwrap().contains("us_west_2"));
+
+        // All six Security-Lake-ingested sources must be registered.
+        for name in [
+            "cloudtrail",
+            "vpc-flow-logs",
+            "route53-resolver",
+            "security-hub",
+            "lambda-execution",
+            "eks-audit",
+        ] {
+            assert!(
+                catalog.get_source(name).is_some(),
+                "missing Security Lake source registration: {name}"
+            );
+        }
     }
 }

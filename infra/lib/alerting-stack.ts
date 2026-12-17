@@ -1,9 +1,12 @@
 import * as cdk from "aws-cdk-lib";
+import * as cloudwatch from "aws-cdk-lib/aws-cloudwatch";
+import * as cwActions from "aws-cdk-lib/aws-cloudwatch-actions";
 import * as events from "aws-cdk-lib/aws-events";
 import * as targets from "aws-cdk-lib/aws-events-targets";
 import * as iam from "aws-cdk-lib/aws-iam";
+import * as eventSources from "aws-cdk-lib/aws-lambda-event-sources";
 import * as sns from "aws-cdk-lib/aws-sns";
-import * as subscriptions from "aws-cdk-lib/aws-sns-subscriptions";
+import * as sqs from "aws-cdk-lib/aws-sqs";
 import { Construct } from "constructs";
 import { RustLambda } from "./constructs/rust-lambda.js";
 
@@ -11,6 +14,16 @@ export interface AlertingStackProps extends cdk.StackProps {
   readonly healthCacheTableName: string;
   /** Path to cargo-lambda output for irone-alerting (undefined = dummy). */
   readonly alertingLambdaCodePath?: string;
+  /** Path to cargo-lambda output for irone-forwarder (undefined = dummy). */
+  readonly forwarderLambdaCodePath?: string;
+  /**
+   * Webhook the forwarder POSTs alerts to (Slack-compatible `{"text": ...}`).
+   *
+   * Read from the `SECDASH_ALERT_WEBHOOK_URL` environment variable at synth
+   * time so the URL never lands in source or in the CloudFormation template as
+   * a literal in version control.
+   */
+  readonly alertWebhookUrl?: string;
   /** S3 bucket for investigation artifacts. */
   readonly reportBucket?: string;
   /** Step Functions state machine ARN for investigation enrichment. */
@@ -43,13 +56,80 @@ export class AlertingStack extends cdk.Stack {
       criticalAlertsTopic.node.defaultChild as sns.CfnTopic
     ).overrideLogicalId("CriticalAlertsTopicF16F2E77");
 
-    // Email subscriptions (matching deployed)
-    alertsTopic.addSubscription(
-      new subscriptions.EmailSubscription("bryan.egan@gmail.com")
+    // --- Alert delivery ---
+    //
+    // Email subscriptions are deliberately NOT declared here. They do not work
+    // on this account: `Subscribe` returns `pending confirmation`, then SNS
+    // reaps the subscription minutes later. Across three attempts and two
+    // addresses, CloudTrail recorded zero `ConfirmSubscription` events and zero
+    // `Unsubscribe` calls — the confirmation mail never arrives and no API
+    // exposes why. CloudFormation makes this worse: it creates the subscription
+    // pending, AWS deletes it, and CFN still believes the resource exists, so
+    // later deploys never recreate it. Both topics sat at zero subscribers for
+    // months with the CDK insisting otherwise.
+    //
+    // Delivery goes through the forwarder Lambda below instead. An SNS-to-Lambda
+    // subscription is auto-confirmed, so there is no handshake to fail.
+
+    // --- Dead-letter queue for failed async alerting invocations ---
+    //
+    // RECONCILIATION NOTE (2026-08-01): this queue and the alarms below were
+    // first created out-of-band via the CLI so monitoring went live immediately.
+    // CloudFormation does not know about those resources yet.
+    //   - The four alarms adopt cleanly: CFN uses PutMetricAlarm, which upserts.
+    //   - This queue does NOT. CreateQueue is only idempotent when every
+    //     attribute matches, so the first `cdk deploy` of this stack may fail
+    //     with QueueNameExists.
+    // If it does: delete the queue, wait 60s (SQS forbids recreating a queue
+    // with the same name inside that window), then redeploy.
+    const alertingDlq = new sqs.Queue(this, "AlertingDlq", {
+      queueName: "secdash-alerting-dlq",
+      retentionPeriod: cdk.Duration.days(14),
+    });
+
+    // --- Forwarder Lambda: SNS -> webhook ---
+    const forwarder = new RustLambda(this, "Forwarder", {
+      codePath: props.forwarderLambdaCodePath,
+      functionName: "secdash-forwarder",
+      description: "irone alert forwarder (Rust, SNS -> webhook)",
+      memorySize: 256,
+      timeout: 30,
+      environment: {
+        SECDASH_ALERT_WEBHOOK_URL: props.alertWebhookUrl ?? "",
+      },
+    });
+
+    forwarder.function.addEventSource(
+      new eventSources.SnsEventSource(alertsTopic)
     );
-    criticalAlertsTopic.addSubscription(
-      new subscriptions.EmailSubscription("bryan.egan@gmail.com")
+    forwarder.function.addEventSource(
+      new eventSources.SnsEventSource(criticalAlertsTopic)
     );
+
+    // The forwarder must not publish to the topics it consumes — that is a
+    // loop. Its failures surface through its own error alarm below instead.
+    const forwarderErrorAlarm = new cloudwatch.Alarm(
+      this,
+      "ForwarderErrorsAlarm",
+      {
+        alarmName: "irone-forwarder-errors",
+        alarmDescription:
+          "irone: the alert forwarder failed — alerts are not reaching the webhook",
+        metric: forwarder.function.metricErrors({
+          period: cdk.Duration.minutes(5),
+          statistic: "Sum",
+        }),
+        threshold: 0,
+        evaluationPeriods: 1,
+        comparisonOperator:
+          cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
+        treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+      }
+    );
+    // Deliberately no SNS action: notifying about a broken notifier through the
+    // broken notifier is circular. This one is watched in the console, and it
+    // is the single alarm whose failure mode cannot be self-reported.
+    void forwarderErrorAlarm;
 
     // --- Alerting Lambda ---
     const alertingLambda = new RustLambda(this, "Alerting", {
@@ -59,6 +139,7 @@ export class AlertingStack extends cdk.Stack {
       description: "irone alerting (Rust, EventBridge scheduled)",
       memorySize: 1024,
       timeout: 900,
+      deadLetterQueue: alertingDlq,
       environment: {
         SECDASH_ALERTS_TOPIC_ARN: alertsTopic.topicArn,
         SECDASH_CRITICAL_ALERTS_TOPIC_ARN: criticalAlertsTopic.topicArn,
@@ -195,6 +276,12 @@ export class AlertingStack extends cdk.Stack {
         event: events.RuleTargetInput.fromObject({
           check_type: "detections",
         }),
+        // EventBridge-side failures (delivery never reaches Lambda) are a
+        // distinct failure mode from Lambda-side async failures, and need
+        // their own DLQ wiring.
+        deadLetterQueue: alertingDlq,
+        retryAttempts: 2,
+        maxEventAge: cdk.Duration.hours(1),
       })
     );
     (
@@ -223,6 +310,108 @@ export class AlertingStack extends cdk.Stack {
     (
       freshnessRule.node.defaultChild as events.CfnRule
     ).overrideLogicalId("FreshnessCheckRule29BBB3A3");
+
+    // --- Alarms ---
+    // Everything routes to the critical topic; the account previously had a
+    // single alarm total (RootAccountUsage), so irone ran unattended hourly
+    // with nothing watching it.
+    const alarmAction = new cwActions.SnsAction(criticalAlertsTopic);
+
+    const errorAlarm = new cloudwatch.Alarm(this, "AlertingErrorsAlarm", {
+      alarmName: "irone-alerting-errors",
+      alarmDescription: "irone: secdash-alerting returned errors",
+      metric: alertingLambda.function.metricErrors({
+        period: cdk.Duration.hours(1),
+        statistic: "Sum",
+      }),
+      threshold: 0,
+      evaluationPeriods: 1,
+      comparisonOperator:
+        cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    });
+    errorAlarm.addAlarmAction(alarmAction);
+    errorAlarm.addOkAction(alarmAction);
+
+    // Watch the *rule*, not the function. Both DetectionCheckRule (24/day) and
+    // FreshnessCheckRule (96/day) invoke the same Lambda, so a function-level
+    // Invocations alarm cannot distinguish "detections stalled" from "all
+    // quiet" — 96/day of freshness traffic would mask a dead detection path.
+    const quietAlarm = new cloudwatch.Alarm(this, "DetectionPipelineQuietAlarm", {
+      alarmName: "irone-detection-pipeline-quiet",
+      alarmDescription:
+        "irone: secdash-detection-check fired <20 times in 24h (expected 24). Detection pipeline stalled.",
+      metric: new cloudwatch.Metric({
+        namespace: "AWS/Events",
+        metricName: "TriggeredRules",
+        dimensionsMap: { RuleName: "secdash-detection-check" },
+        period: cdk.Duration.days(1),
+        statistic: "Sum",
+      }),
+      threshold: 20,
+      evaluationPeriods: 1,
+      comparisonOperator: cloudwatch.ComparisonOperator.LESS_THAN_THRESHOLD,
+      treatMissingData: cloudwatch.TreatMissingData.BREACHING,
+    });
+    quietAlarm.addAlarmAction(alarmAction);
+    quietAlarm.addOkAction(alarmAction);
+
+    const durationAlarm = new cloudwatch.Alarm(this, "AlertingDurationAlarm", {
+      alarmName: "irone-alerting-duration-high",
+      alarmDescription:
+        "irone: secdash-alerting p99 duration >720s (80% of the 900s timeout)",
+      metric: alertingLambda.function.metricDuration({
+        period: cdk.Duration.hours(1),
+        statistic: "p99",
+      }),
+      threshold: 720_000,
+      evaluationPeriods: 2,
+      comparisonOperator:
+        cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    });
+    durationAlarm.addAlarmAction(alarmAction);
+
+    // A silent-degradation alarm, not a failure alarm. If IcebergConnector::new
+    // fails, irone falls back to Athena and keeps returning *correct* results —
+    // just 4-12x slower (route53 0.38s -> 1.48s, security-hub 0.61s -> 4.70s).
+    // Nothing else surfaces that: no errors, no failed invocations, no changed
+    // output. The EMF metric is emitted only on fallback, so missing data is
+    // the healthy state.
+    const fallbackAlarm = new cloudwatch.Alarm(this, "IcebergFallbackAlarm", {
+      alarmName: "irone-iceberg-fallback",
+      alarmDescription:
+        "irone: a source fell back from direct Iceberg queries to Athena — correct but far slower",
+      metric: new cloudwatch.Metric({
+        namespace: "irone",
+        metricName: "IcebergFallbacks",
+        period: cdk.Duration.hours(1),
+        statistic: "Sum",
+      }),
+      threshold: 0,
+      evaluationPeriods: 1,
+      comparisonOperator:
+        cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    });
+    fallbackAlarm.addAlarmAction(alarmAction);
+    fallbackAlarm.addOkAction(alarmAction);
+
+    const dlqAlarm = new cloudwatch.Alarm(this, "AlertingDlqAlarm", {
+      alarmName: "irone-alerting-dlq-not-empty",
+      alarmDescription:
+        "irone: messages in secdash-alerting-dlq — an async invocation failed all retries",
+      metric: alertingDlq.metricApproximateNumberOfMessagesVisible({
+        period: cdk.Duration.minutes(5),
+        statistic: "Maximum",
+      }),
+      threshold: 0,
+      evaluationPeriods: 1,
+      comparisonOperator:
+        cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    });
+    dlqAlarm.addAlarmAction(alarmAction);
 
     // --- Outputs ---
     new cdk.CfnOutput(this, "AlertsTopicArn", {

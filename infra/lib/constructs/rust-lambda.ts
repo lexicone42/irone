@@ -1,6 +1,7 @@
 import * as path from "node:path";
 import { Duration } from "aws-cdk-lib";
 import * as lambda from "aws-cdk-lib/aws-lambda";
+import * as sqs from "aws-cdk-lib/aws-sqs";
 import { Construct } from "constructs";
 
 const DUMMY_BOOTSTRAP = path.join(__dirname, "dummy-bootstrap");
@@ -23,6 +24,23 @@ export interface RustLambdaProps {
    * Default: a dummy placeholder — real deploys use the deploy script.
    */
   readonly codePath?: string;
+  /**
+   * X-Ray tracing mode (default ACTIVE).
+   *
+   * At irone's volume (~6.5k invocations/month across all functions) this sits
+   * well inside the 100k-traces/month free tier. CDK grants the execution role
+   * the required xray:PutTraceSegments / PutTelemetryRecords permissions.
+   */
+  readonly tracing?: lambda.Tracing;
+  /**
+   * Dead-letter queue for failed *asynchronous* invocations.
+   *
+   * Only meaningful for async invoke paths (EventBridge, SNS, S3 events).
+   * Synchronous callers — API Gateway, or Step Functions using
+   * `arn:aws:states:::lambda:invoke` — never route to a DLQ; their failures
+   * surface to the caller instead.
+   */
+  readonly deadLetterQueue?: sqs.IQueue;
 }
 
 /**
@@ -47,6 +65,8 @@ export class RustLambda extends Construct {
       timeout: Duration.seconds(props.timeout ?? 120),
       description: props.description,
       environment: props.environment,
+      tracing: props.tracing ?? lambda.Tracing.ACTIVE,
+      deadLetterQueue: props.deadLetterQueue,
     });
 
     if (props.logicalId) {

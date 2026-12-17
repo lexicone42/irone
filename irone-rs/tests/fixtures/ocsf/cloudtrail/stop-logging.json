@@ -1,0 +1,61 @@
+{
+  "activity_id": 3,
+  "activity_name": "Update",
+  "category_name": "Application Activity",
+  "category_uid": 6,
+  "class_name": "API Activity",
+  "class_uid": 6003,
+  "type_uid": 600303,
+  "actor": {
+    "user": {
+      "name": "attacker",
+      "type": "IAMUser",
+      "type_id": 1,
+      "uid": "arn:aws:iam::123456789012:user/attacker",
+      "account": {
+        "uid": "123456789012"
+      }
+    }
+  },
+  "api": {
+    "operation": "StopLogging",
+    "service": {
+      "name": "cloudtrail.amazonaws.com"
+    },
+    "response": {
+      "code": 200,
+      "message": "Success"
+    },
+    "request": {
+      "uid": "00000000-0000-0000-0000-000000000002",
+      "data": {
+        "name": "management-events-trail"
+      }
+    }
+  },
+  "resources": [
+    {
+      "type": "AWS::CloudTrail::Trail",
+      "uid": "arn:aws:cloudtrail:us-west-2:123456789012:trail/management-events-trail"
+    }
+  ],
+  "src_endpoint": {
+    "ip": "203.0.113.17"
+  },
+  "time": "2026-01-01T14:35:11Z",
+  "status": "Success",
+  "status_id": 1,
+  "cloud": {
+    "provider": "AWS",
+    "region": "us-west-2",
+    "account": {
+      "uid": "123456789012"
+    }
+  },
+  "metadata": {
+    "product": {
+      "name": "CloudTrail",
+      "vendor_name": "AWS"
+    }
+  }
+}

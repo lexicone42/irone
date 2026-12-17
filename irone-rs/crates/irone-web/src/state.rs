@@ -214,6 +214,8 @@ mod tests {
             ..WebConfig::default()
         };
         let state = create_app_state(config).await;
-        assert_eq!(state.catalog.read().await.len(), 5);
+        // 6 = cloudtrail, vpc-flow-logs, route53-resolver, security-hub,
+        //     lambda-execution, eks-audit
+        assert_eq!(state.catalog.read().await.len(), 6);
     }
 }

@@ -1,0 +1,239 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/lexicone42/irone/rules/rule-schema.json",
+  "title": "irone detection rule",
+  "description": "Schema for YAML detection rules loaded by irone-core::detections::DetectionRunner. Reference with '# yaml-language-server: $schema=./rule-schema.json' for editor autocomplete.",
+  "type": "object",
+  "required": ["id", "name"],
+  "additionalProperties": true,
+  "properties": {
+    "id": {
+      "type": "string",
+      "pattern": "^detect-[a-z0-9-]+$",
+      "description": "Unique rule identifier. Must start with 'detect-' and use kebab-case."
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Human-readable rule name shown in UI and alerts."
+    },
+    "description": {
+      "type": "string",
+      "description": "Multi-line explanation of the detection, attack pattern, and rationale."
+    },
+    "author": {
+      "type": "string",
+      "description": "Rule author attribution."
+    },
+    "severity": {
+      "type": "string",
+      "enum": ["critical", "high", "medium", "low", "info"],
+      "default": "medium",
+      "description": "Detection severity level."
+    },
+    "event_class": {
+      "type": "string",
+      "enum": [
+        "file_activity",
+        "kernel_extension",
+        "kernel_activity",
+        "memory_activity",
+        "module_activity",
+        "scheduled_job_activity",
+        "process_activity",
+        "security_finding",
+        "vulnerability_finding",
+        "compliance_finding",
+        "detection_finding",
+        "incident_finding",
+        "account_change",
+        "authentication",
+        "authorize_session",
+        "entity_management",
+        "user_access_management",
+        "group_management",
+        "network_activity",
+        "http_activity",
+        "dns_activity",
+        "dhcp_activity",
+        "rdp_activity",
+        "smb_activity",
+        "ssh_activity",
+        "ftp_activity",
+        "email_activity",
+        "network_file_activity",
+        "email_file_activity",
+        "email_url_activity",
+        "ntp_activity",
+        "tunnel_activity",
+        "web_resource_access_activity",
+        "application_lifecycle",
+        "api_activity",
+        "web_resource_activity",
+        "datastore_activity",
+        "file_hosting_activity",
+        "scan_activity"
+      ],
+      "description": "OCSF event class this rule targets. Presence of this field marks the rule as an OCSF-native detection."
+    },
+    "limit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100000,
+      "default": 5000,
+      "description": "Maximum events fetched per scan (OCSF rules only)."
+    },
+    "threshold": {
+      "type": "integer",
+      "minimum": 1,
+      "default": 1,
+      "description": "Number of matching events required to trigger the detection."
+    },
+    "schedule": {
+      "type": "string",
+      "default": "rate(5 minutes)",
+      "description": "EventBridge schedule expression (rate(...) or cron(...))."
+    },
+    "enabled": {
+      "type": "boolean",
+      "default": true,
+      "description": "Whether the rule participates in scheduled scans. Disabled rules still load but do not fire."
+    },
+    "tags": {
+      "type": "array",
+      "items": {"type": "string"},
+      "description": "Freeform tags for UI filtering (e.g. 'persistence', 'iam', 'defense-evasion')."
+    },
+    "mitre_attack": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^T[0-9]{4}(\\.[0-9]{3})?$",
+        "description": "MITRE ATT&CK technique ID, format T#### or T####.###."
+      },
+      "description": "MITRE ATT&CK technique IDs. Prefer specific sub-techniques."
+    },
+    "references": {
+      "type": "array",
+      "items": {"type": "string", "format": "uri"},
+      "description": "URLs to attack documentation, threat intel, or vendor docs."
+    },
+    "data_sources": {
+      "type": "array",
+      "items": {"type": "string"},
+      "description": "Data sources this rule runs against (e.g. 'cloudtrail', 'eks-audit', 'gcp-audit'). An empty list means 'any source'."
+    },
+    "group_by": {
+      "type": "array",
+      "items": {"type": "string"},
+      "description": "OCSF fields to group match counts by (affects sample aggregation only)."
+    },
+    "filters": {
+      "type": "array",
+      "description": "Declarative post-query predicates applied to OCSF events. Combined with AND.",
+      "items": {
+        "type": "object",
+        "required": ["field"],
+        "additionalProperties": false,
+        "properties": {
+          "field": {
+            "type": "string",
+            "description": "OCSF field in dot-path notation (e.g. 'actor.user.type')."
+          },
+          "equals": {
+            "type": "string",
+            "description": "Exact string match (pushdown)."
+          },
+          "not_equals": {
+            "type": "string",
+            "description": "Exclusion; values different from this pass (pushdown)."
+          },
+          "contains": {
+            "type": "string",
+            "description": "Substring match (pushdown)."
+          },
+          "in": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Membership in a list of allowed values (pushdown)."
+          },
+          "regex": {
+            "type": "string",
+            "description": "Full regex match. Evaluated post-query in Rust (no pushdown)."
+          }
+        },
+        "oneOf": [
+          {"required": ["equals"]},
+          {"required": ["not_equals"]},
+          {"required": ["contains"]},
+          {"required": ["in"]},
+          {"required": ["regex"]}
+        ]
+      }
+    },
+    "query": {
+      "type": "string",
+      "description": "Raw SQL query template (SQL rules only). Placeholders: {start_time}, {end_time}."
+    },
+    "queries": {
+      "type": "object",
+      "description": "Target-keyed query map for dual-target rules. Keys: 'athena', 'cloudwatch', 'logs_insights', 'sql', 'security_lake'.",
+      "additionalProperties": {"type": "string"}
+    },
+    "log_type": {
+      "type": "string",
+      "enum": ["cloudwatch_logs", "security_lake", "athena"],
+      "description": "Legacy hint for dual-target rules — tells the loader which default target to use."
+    },
+    "test_cases": {
+      "type": "array",
+      "description": "Embedded unit tests. Each case runs synthetic events through the rule's filters and threshold.",
+      "items": {
+        "type": "object",
+        "required": ["name", "events", "expected"],
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Short description of what this case asserts."
+          },
+          "events": {
+            "type": "array",
+            "description": "Synthetic OCSF events. Keys use dot-path notation (e.g. 'actor.user.type'). All values coerced to strings.",
+            "items": {
+              "type": "object",
+              "additionalProperties": true
+            }
+          },
+          "expected": {
+            "type": "object",
+            "required": ["triggered"],
+            "additionalProperties": false,
+            "properties": {
+              "triggered": {
+                "type": "boolean",
+                "description": "Whether the rule should fire on these events."
+              },
+              "match_count": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Exact number of matching events (optional — asserts both filter pass and count)."
+              },
+              "threshold_override": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "Override the rule threshold for this test case only. Useful when production threshold is high (e.g. 10)."
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "anyOf": [
+    {"required": ["event_class"]},
+    {"required": ["query"]},
+    {"required": ["queries"]},
+    {"required": ["log_type"]}
+  ]
+}

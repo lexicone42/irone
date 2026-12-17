@@ -237,7 +237,7 @@ impl InvestigationStore {
         }
 
         // Sort newest first (matching Python's ORDER BY created_at DESC)
-        summaries.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        summaries.sort_by_key(|s| std::cmp::Reverse(s.created_at));
         Ok(summaries)
     }
 
@@ -318,7 +318,7 @@ impl InvestigationStore {
         }
 
         // Sort newest first
-        records.sort_by(|a, b| b.executed_at.cmp(&a.executed_at));
+        records.sort_by_key(|r| std::cmp::Reverse(r.executed_at));
         records.truncate(limit);
         Ok(records)
     }

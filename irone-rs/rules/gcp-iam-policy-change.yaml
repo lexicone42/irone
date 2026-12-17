@@ -1,3 +1,6 @@
+# DISABLED: AWS Security Lake doesn't natively ingest GCP audit logs.
+# This rule ships as a future-coverage target; re-enable once a custom
+# Security Lake source or separate GCP connector is wired up.
 id: detect-gcp-iam-policy-change
 name: GCP IAM Policy Modification
 description: >
@@ -7,6 +10,7 @@ description: >
   primary privilege escalation vector.
 author: irone contributors
 severity: high
+enabled: false
 event_class: api_activity
 limit: 1000
 threshold: 1

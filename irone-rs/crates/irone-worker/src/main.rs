@@ -72,9 +72,8 @@ async fn handler(event: LambdaEvent<WorkerEvent>) -> Result<WorkerResult, Error>
     let (catalog, connector, _region) = irone_aws::init_from_env(&sdk_config, &payload.source_name)
         .await
         .map_err(Error::from)?;
-    let use_direct_query = std::env::var("SECDASH_USE_DIRECT_QUERY")
-        .map(|v| v.eq_ignore_ascii_case("true"))
-        .unwrap_or(true);
+    let use_direct_query =
+        std::env::var("SECDASH_USE_DIRECT_QUERY").map_or(true, |v| v.eq_ignore_ascii_case("true"));
 
     // 3. Full enrichment: graph + timeline
     let mut builder = GraphBuilder::new();
@@ -233,7 +232,11 @@ async fn handler(event: LambdaEvent<WorkerEvent>) -> Result<WorkerResult, Error>
 async fn main() -> Result<(), Error> {
     tracing_subscriber::fmt().json().with_target(false).init();
 
-    lambda_runtime::run(service_fn(handler)).await
+    // Box::pin keeps the ~18KB handler future off the stack. The enrichment
+    // path (graph build + cross-source + IAM) makes this the largest future in
+    // the workspace, and it grew past clippy's large_futures threshold with the
+    // arrow 58 / aws-sdk bump.
+    Box::pin(lambda_runtime::run(service_fn(handler))).await
 }
 
 #[cfg(test)]

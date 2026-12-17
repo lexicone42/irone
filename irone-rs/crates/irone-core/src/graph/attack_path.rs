@@ -731,7 +731,7 @@ fn classify_network_flow(
     };
 
     let action = format!("Network flow to {dst_label}");
-    let narrative = format!("{src_label} communicated with {dst_label}{context}.",);
+    let narrative = format!("{src_label} communicated with {dst_label}{context}.");
 
     (phase, action, narrative)
 }

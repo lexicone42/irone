@@ -9,6 +9,11 @@
 //! | "investigation"  | `<uuid>`      | type-created_at, status-created_at |
 //! | "detection_run"  | `dr#<uuid>`   | type-created_at               |
 
+// aws_sdk_dynamodb::Error grew past clippy's result_large_err threshold (168B)
+// in the late-2026 SDK. It is the SDK's own type, only on the failure path,
+// and boxing it breaks `?` (SdkError -> Error -> Box is two conversions).
+#![allow(clippy::result_large_err)]
+
 use aws_sdk_dynamodb::types::AttributeValue;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -290,12 +295,10 @@ impl DynamoInvestigationStore {
             return false;
         }
 
-        let is_stale = DateTime::parse_from_rfc3339(&meta.updated_at)
-            .map(|updated| {
-                let age = Utc::now() - updated.with_timezone(&Utc);
-                age.num_minutes() > ENRICHING_TIMEOUT_MINUTES
-            })
-            .unwrap_or(true);
+        let is_stale = DateTime::parse_from_rfc3339(&meta.updated_at).map_or(true, |updated| {
+            let age = Utc::now() - updated.with_timezone(&Utc);
+            age.num_minutes() > ENRICHING_TIMEOUT_MINUTES
+        });
 
         if !is_stale {
             return false;

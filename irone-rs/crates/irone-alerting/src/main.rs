@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::Path;
 
 use aws_sdk_dynamodb::types::AttributeValue;
@@ -6,8 +7,10 @@ use irone_aws::health_cache::HealthCacheClient;
 use irone_aws::security_hub::SecurityHubNotifier;
 use irone_aws::sns::SnsNotifier;
 use irone_core::audit;
+use irone_core::catalog::DataCatalog;
 use irone_core::detections::{DetectionResult, DetectionRunner, Severity};
 use irone_core::graph::GraphBuilder;
+use irone_core::metrics::MetricDocument;
 use irone_core::notifications::{NotificationChannel, SecurityAlert};
 use lambda_runtime::{Error, LambdaEvent, service_fn};
 use serde::{Deserialize, Serialize};
@@ -45,23 +48,100 @@ async fn handler(event: LambdaEvent<AlertEvent>) -> Result<AlertResult, Error> {
     }
 }
 
-/// Run all detection rules against the cloudtrail source, send alerts, auto-investigate criticals.
+/// Run all enabled detection rules against every registered Security
+/// Lake source, send alerts, and auto-investigate critical findings.
+///
+/// Iterates sources sequentially — each source builds its own
+/// `IcebergConnector` and calls `run_all`, whose scan cache coalesces
+/// duplicate scans within a source. With the cache, per-source wall
+/// time drops from ~160s to ~20s, so sequential iteration across
+/// 6 sources fits comfortably under Lambda's 15-minute budget.
+#[allow(clippy::too_many_lines)]
 async fn run_detections(sdk_config: &aws_config::SdkConfig) -> Result<AlertResult, Error> {
     let alerts_topic = std::env::var("SECDASH_ALERTS_TOPIC_ARN")?;
     let critical_topic = std::env::var("SECDASH_CRITICAL_ALERTS_TOPIC_ARN")?;
 
-    let (_catalog, connector, region) = irone_aws::init_from_env(sdk_config, "cloudtrail").await?;
-
-    // Load rules
+    // Load rules once — they're reused across every source scan.
     let mut runner = DetectionRunner::new();
     let rules_dir = Path::new("rules");
     let loaded = runner.load_rules_from_directory(rules_dir);
     tracing::info!(loaded, "loaded detection rules");
 
-    // Run all enabled rules with 60-min lookback (matches schedule interval)
-    let results = runner
-        .run_all(&connector, None, None, 60, Some("cloudtrail"))
-        .await;
+    // Discover which sources to scan from the canonical catalog.
+    // This replaces the previous hardcoded `"cloudtrail"` — any source
+    // registered in `DataCatalog::register_security_lake_sources` that
+    // has rules targeting it will be scanned.
+    let security_lake_db = std::env::var("SECDASH_SECURITY_LAKE_DB").unwrap_or_default();
+    let region = std::env::var("SECDASH_REGION").unwrap_or_else(|_| "us-west-2".into());
+    let mut catalog = DataCatalog::new();
+    if !security_lake_db.is_empty() {
+        catalog.register_security_lake_sources(&security_lake_db, &region);
+    }
+
+    // Collect the set of sources that at least one enabled rule targets.
+    // A source with zero rules isn't worth the scan cost.
+    let mut sources_to_scan: HashSet<String> = HashSet::new();
+    for rule in runner.list_rules(true) {
+        for source in &rule.metadata().data_sources {
+            if catalog.get_source(source).is_some() {
+                sources_to_scan.insert(source.clone());
+            } else {
+                tracing::debug!(
+                    rule_id = rule.id(),
+                    source,
+                    "rule targets unregistered source — skipping"
+                );
+            }
+        }
+    }
+    let sources_to_scan: Vec<String> = {
+        let mut v: Vec<_> = sources_to_scan.into_iter().collect();
+        v.sort();
+        v
+    };
+
+    tracing::info!(
+        sources = ?sources_to_scan,
+        "scanning sources"
+    );
+
+    let run_start = std::time::Instant::now();
+    let mut results: Vec<DetectionResult> = Vec::new();
+    let mut last_region = region.clone();
+    // Per-source rule counts ride along as an EMF property rather than a
+    // dimension — dimensioning by source would multiply billed metric count
+    // by the number of sources for no alarming benefit.
+    let mut rules_per_source: Vec<String> = Vec::new();
+    let mut sources_failed = 0_usize;
+
+    for source in &sources_to_scan {
+        tracing::info!(source, "initializing connector");
+        let (_catalog, connector, src_region) =
+            match irone_aws::init_from_env(sdk_config, source).await {
+                Ok(tuple) => tuple,
+                Err(e) => {
+                    tracing::error!(source, error = %e, "connector init failed — skipping source");
+                    sources_failed += 1;
+                    continue;
+                }
+            };
+        last_region = src_region;
+        let source_results = runner
+            .run_all(&connector, None, None, 60, Some(source.as_str()))
+            .await;
+        tracing::info!(source, rules = source_results.len(), "source scan complete");
+        rules_per_source.push(format!("{source}={}", source_results.len()));
+
+        // Persist this source's runs with the correct source_name
+        // attribution. Doing it per-source keeps the source label
+        // accurate in DynamoDB — previously the whole batch was
+        // hardcoded to "cloudtrail".
+        persist_detection_runs(sdk_config, &source_results, source).await;
+
+        results.extend(source_results);
+    }
+
+    let region = last_region;
     let rules_checked = results.len();
 
     let triggered_results: Vec<&DetectionResult> = results.iter().filter(|r| r.triggered).collect();
@@ -70,19 +150,29 @@ async fn run_detections(sdk_config: &aws_config::SdkConfig) -> Result<AlertResul
     tracing::info!(
         rules_checked,
         triggered = triggered_count,
-        "detection run complete"
+        sources_scanned = sources_to_scan.len(),
+        "multi-source detection run complete"
     );
 
-    // Persist detection run records to DynamoDB (so web Lambda's /detections/history works)
-    persist_detection_runs(sdk_config, &results).await;
+    // Four undimensioned metrics ≈ $1.20/mo. Everything else is a free
+    // searchable property. DetectionsTriggered is the one that makes irone's
+    // silence legible: a flat zero line is the signal a canary would break.
+    MetricDocument::new()
+        .count("DetectionsTriggered", triggered_count)
+        .count("RulesChecked", rules_checked)
+        .count("SourcesScanned", sources_to_scan.len())
+        .duration_ms("RunDurationMs", run_start.elapsed())
+        .property("sources", sources_to_scan.join(","))
+        .property("rules_per_source", rules_per_source.join(","))
+        .property("sources_failed", sources_failed as u64)
+        .emit();
 
     // Build notifiers
     let sns_alerts = SnsNotifier::new(sdk_config, alerts_topic);
     let sns_critical = SnsNotifier::new(sdk_config, critical_topic);
 
     let security_hub = if std::env::var("SECDASH_SECURITY_HUB_ENABLED")
-        .map(|v| v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
+        .is_ok_and(|v| v.eq_ignore_ascii_case("true"))
     {
         let account_id = std::env::var("SECDASH_ACCOUNT_ID").unwrap_or_else(|_| "unknown".into());
         Some(SecurityHubNotifier::new(sdk_config, account_id, region))
@@ -238,7 +328,11 @@ async fn run_freshness_check(
 ///
 /// Writes all detection run results (triggered and non-triggered) so the
 /// web Lambda's `/api/detections/history` endpoint can show scheduled runs.
-async fn persist_detection_runs(sdk_config: &aws_config::SdkConfig, results: &[DetectionResult]) {
+async fn persist_detection_runs(
+    sdk_config: &aws_config::SdkConfig,
+    results: &[DetectionResult],
+    source_name: &str,
+) {
     let table = match std::env::var("SECDASH_INVESTIGATIONS_TABLE") {
         Ok(t) if !t.is_empty() => t,
         _ => return,
@@ -281,7 +375,10 @@ async fn persist_detection_runs(sdk_config: &aws_config::SdkConfig, results: &[D
                 AttributeValue::S(r.executed_at.to_rfc3339()),
             );
             item.insert("lookback_minutes".into(), AttributeValue::N("60".into()));
-            item.insert("source_name".into(), AttributeValue::S("cloudtrail".into()));
+            item.insert(
+                "source_name".into(),
+                AttributeValue::S(source_name.to_string()),
+            );
             if let Some(ref err) = r.error {
                 item.insert("error_message".into(), AttributeValue::S(err.clone()));
             }
@@ -489,7 +586,9 @@ async fn auto_investigate(
 async fn main() -> Result<(), Error> {
     tracing_subscriber::fmt().json().with_target(false).init();
 
-    lambda_runtime::run(service_fn(handler)).await
+    // Box::pin keeps the ~17KB handler future off the stack; it crossed
+    // clippy's large_futures threshold with the arrow 58 / aws-sdk bump.
+    Box::pin(lambda_runtime::run(service_fn(handler))).await
 }
 
 #[cfg(test)]

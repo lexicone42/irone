@@ -1,0 +1,66 @@
+{
+  "activity_id": 1,
+  "activity_name": "Create",
+  "category_name": "Identity & Access Management",
+  "category_uid": 3,
+  "class_name": "Account Change",
+  "class_uid": 3001,
+  "type_uid": 300101,
+  "actor": {
+    "user": {
+      "name": "attacker",
+      "type": "IAMUser",
+      "type_id": 1,
+      "uid": "arn:aws:iam::123456789012:user/attacker",
+      "account": {
+        "uid": "123456789012"
+      }
+    }
+  },
+  "api": {
+    "operation": "CreateAccessKey",
+    "service": {
+      "name": "iam.amazonaws.com"
+    },
+    "response": {
+      "code": 200,
+      "message": "Success"
+    },
+    "request": {
+      "uid": "00000000-0000-0000-0000-000000000004",
+      "data": {
+        "userName": "victim"
+      }
+    }
+  },
+  "user": {
+    "name": "victim",
+    "type": "IAMUser",
+    "uid": "arn:aws:iam::123456789012:user/victim"
+  },
+  "resources": [
+    {
+      "type": "AWS::IAM::AccessKey",
+      "uid": "AKIAIOSFODNN7EXAMPLE"
+    }
+  ],
+  "src_endpoint": {
+    "ip": "203.0.113.17"
+  },
+  "time": "2026-01-01T14:36:22Z",
+  "status": "Success",
+  "status_id": 1,
+  "cloud": {
+    "provider": "AWS",
+    "region": "us-east-1",
+    "account": {
+      "uid": "123456789012"
+    }
+  },
+  "metadata": {
+    "product": {
+      "name": "CloudTrail",
+      "vendor_name": "AWS"
+    }
+  }
+}

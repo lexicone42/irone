@@ -244,7 +244,9 @@ async fn dashboard_summary_with_data() {
     let app = build_router(state, None);
     let (status, body) = get(app, "/api/dashboard").await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["source_count"], 5);
+    // 6 = cloudtrail, vpc-flow-logs, route53-resolver, security-hub,
+    //     lambda-execution, eks-audit (added 2026-04-11 for EKS coverage)
+    assert_eq!(body["source_count"], 6);
     assert_eq!(body["investigation_count"], 1);
 }
 

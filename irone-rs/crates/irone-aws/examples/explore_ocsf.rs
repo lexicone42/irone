@@ -182,8 +182,7 @@ async fn main() {
                 for row in qr.rows() {
                     let uid = row
                         .get("class_uid")
-                        .map(std::string::ToString::to_string)
-                        .unwrap_or_default();
+                        .map_or_default(std::string::ToString::to_string);
                     let name = row
                         .get("class_name")
                         .and_then(serde_json::Value::as_str)

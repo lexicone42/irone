@@ -1,0 +1,78 @@
+{
+  "activity_id": 1,
+  "activity_name": "Create",
+  "category_name": "Application Activity",
+  "category_uid": 6,
+  "class_name": "API Activity",
+  "class_uid": 6003,
+  "type_uid": 600301,
+  "actor": {
+    "user": {
+      "name": "system:serviceaccount:default:attacker-sa",
+      "type": "ServiceAccount",
+      "type_id": 2,
+      "uid": "system:serviceaccount:default:attacker-sa"
+    }
+  },
+  "api": {
+    "operation": "create",
+    "service": {
+      "name": "eks.amazonaws.com"
+    },
+    "response": {
+      "code": 201,
+      "message": "Created"
+    },
+    "request": {
+      "uid": "00000000-0000-0000-0000-000000000010",
+      "data": {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {"name": "privileged-pod", "namespace": "default"},
+        "spec": {
+          "containers": [
+            {
+              "name": "escape",
+              "image": "alpine:latest",
+              "securityContext": {
+                "privileged": true
+              },
+              "volumeMounts": [
+                {"name": "host-root", "mountPath": "/host"}
+              ]
+            }
+          ],
+          "volumes": [
+            {"name": "host-root", "hostPath": {"path": "/"}}
+          ]
+        }
+      }
+    }
+  },
+  "resources": [
+    {
+      "type": "Pod",
+      "uid": "default/privileged-pod",
+      "namespace": "default"
+    }
+  ],
+  "src_endpoint": {
+    "ip": "10.0.1.42"
+  },
+  "time": "2026-01-01T15:02:17Z",
+  "status": "Success",
+  "status_id": 1,
+  "cloud": {
+    "provider": "AWS",
+    "region": "us-west-2",
+    "account": {
+      "uid": "123456789012"
+    }
+  },
+  "metadata": {
+    "product": {
+      "name": "EKS Audit",
+      "vendor_name": "AWS"
+    }
+  }
+}

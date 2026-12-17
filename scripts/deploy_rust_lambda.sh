@@ -118,9 +118,18 @@ if [[ "$DEPLOY_ALERTING" == true && -z "${SECDASH_ALERTING_LAMBDA_NAME:-}" ]]; t
 fi
 
 # --- Auto-detect S3 bucket ---
+# Reads SECDASH_REPORT_BUCKET from whichever Lambda is being deployed.
+# The fallback chain must include every supported deploy target so that
+# deploying a single Lambda in isolation works without needing to set
+# SECDASH_S3_BUCKET manually.
 if [[ -z "${SECDASH_S3_BUCKET:-}" ]]; then
     echo "Detecting S3 bucket from Lambda config..."
-    DETECT_LAMBDA="${SECDASH_WEB_LAMBDA_NAME:-${SECDASH_HEALTH_LAMBDA_NAME:-${SECDASH_WORKER_LAMBDA_NAME:-}}}"
+    DETECT_LAMBDA="${SECDASH_WEB_LAMBDA_NAME:-${SECDASH_HEALTH_LAMBDA_NAME:-${SECDASH_WORKER_LAMBDA_NAME:-${SECDASH_ALERTING_LAMBDA_NAME:-}}}}"
+    if [[ -z "$DETECT_LAMBDA" ]]; then
+        echo "ERROR: No Lambda selected for S3 bucket detection."
+        echo "Set SECDASH_S3_BUCKET explicitly or select at least one deploy target."
+        exit 1
+    fi
     SECDASH_S3_BUCKET=$(
         aws lambda get-function-configuration \
             --function-name "$DETECT_LAMBDA" \
@@ -129,10 +138,11 @@ if [[ -z "${SECDASH_S3_BUCKET:-}" ]]; then
             --output text 2>/dev/null
     )
     if [[ -z "$SECDASH_S3_BUCKET" || "$SECDASH_S3_BUCKET" == "None" ]]; then
-        echo "ERROR: Could not detect S3 bucket. Set SECDASH_S3_BUCKET explicitly."
+        echo "ERROR: Could not detect S3 bucket from $DETECT_LAMBDA config."
+        echo "Set SECDASH_S3_BUCKET explicitly."
         exit 1
     fi
-    echo "  Found: $SECDASH_S3_BUCKET"
+    echo "  Found: $SECDASH_S3_BUCKET (from $DETECT_LAMBDA)"
 fi
 
 echo ""

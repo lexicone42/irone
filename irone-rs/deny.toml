@@ -37,8 +37,24 @@ skip-tree = [
 
 [advisories]
 # Deny any crate with a known vulnerability (default behavior in v0.14+)
+#
+# Only ignore what is genuinely blocked upstream, and document why next to it.
+# The quick-xml and rustls-webpki ignores were removed on 2026-12-17: iceberg
+# 0.11 moved to opendal 0.58 (patched quick-xml), and the rustls 0.21 acceptor
+# path that carried rustls-webpki 0.101.7 left the AWS SDK dependency tree.
 ignore = [
     "RUSTSEC-2024-0436",  # paste unmaintained — transitive from iceberg, no fix available
+
+    # chrono unmaintained (not a vulnerability). Pulled in by arrow, parquet,
+    # iceberg and l42-token-handler as well as irone itself, so irone alone
+    # cannot drop it. Revisit when the arrow/iceberg ecosystem migrates.
+    "RUSTSEC-2026-0543",
+
+    # unsafe-libyaml unmaintained (not a vulnerability). Reached ONLY via
+    # irone-core's own serde_yaml 0.9 (itself deprecated), which parses the
+    # bundled detection-rule YAML — trusted input shipped in the Lambda zip.
+    # irone owns this one: TODO migrate rule loading off serde_yaml.
+    "RUSTSEC-2024-0449",
 ]
 
 [sources]

@@ -1,0 +1,108 @@
+name: Test detection rules and core
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+  # irone-rs/Cargo.toml depends on l42-token-handler by path
+  # (../../l42cognitopasskey/rust), a sibling checkout of a separate public repo.
+  # Every job that runs `cargo metadata` needs it on disk at that path. Pinned to
+  # a commit rather than a branch so CI is reproducible; bump deliberately.
+  L42_REPO: https://github.com/lexicone42/l42-cognito-passkey.git
+  L42_REF: b12f9aa
+
+jobs:
+  test:
+    name: cargo test + clippy + fmt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check out l42-token-handler (sibling path dependency)
+        run: |
+          git clone --quiet "$L42_REPO" ../l42cognitopasskey
+          git -C ../l42cognitopasskey checkout --quiet "$L42_REF"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache cargo registry + target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: irone-rs
+
+      - name: Format check
+        working-directory: irone-rs
+        run: cargo fmt --check
+
+      - name: Clippy (deny warnings)
+        working-directory: irone-rs
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run rule test cases (embedded YAML test_cases)
+        working-directory: irone-rs
+        run: cargo test -p irone-core --test rule_test_cases -- --nocapture
+
+      - name: Run full workspace tests
+        working-directory: irone-rs
+        run: cargo test --workspace
+
+  validate-rules:
+    name: Rule YAML structural validation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check out l42-token-handler (sibling path dependency)
+        run: |
+          git clone --quiet "$L42_REPO" ../l42cognitopasskey
+          git -C ../l42cognitopasskey checkout --quiet "$L42_REF"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry + target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: irone-rs
+          key: validate-rules
+
+      - name: Validate YAML parses
+        run: |
+          set -e
+          python3 -c "import sys; print('Python', sys.version)"
+          for rule in irone-rs/rules/*.yaml; do
+            python3 -c "import yaml, sys; yaml.safe_load(open('$rule'))" \
+              || { echo "YAML parse failed for $rule"; exit 1; }
+          done
+          echo "All $(ls irone-rs/rules/*.yaml | wc -l) rule YAML files parse cleanly."
+
+      - name: Run rule validator CLI
+        working-directory: irone-rs
+        run: cargo run -p irone-core --bin validate-rules -- rules
+
+  supply-chain:
+    name: cargo-deny (supply chain)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check out l42-token-handler (sibling path dependency)
+        run: |
+          git clone --quiet "$L42_REPO" ../l42cognitopasskey
+          git -C ../l42cognitopasskey checkout --quiet "$L42_REF"
+      - uses: dtolnay/rust-toolchain@stable
+      # Native install rather than EmbarkStudios/cargo-deny-action: that action
+      # runs in a container that mounts only the workspace, so the sibling l42
+      # checkout above would be invisible to it.
+      - uses: taiki-e/install-action@cargo-deny
+      - name: cargo deny check
+        working-directory: irone-rs
+        run: cargo deny check
