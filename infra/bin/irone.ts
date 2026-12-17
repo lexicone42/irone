@@ -8,6 +8,7 @@ import { WebStack } from "../lib/web-stack.js";
 import { PipelineStack } from "../lib/pipeline-stack.js";
 import { IroneStack } from "../lib/irone-stack.js";
 import { AlertingStack } from "../lib/alerting-stack.js";
+import { CloudWatchPocStack } from "../lib/cloudwatch-poc-stack.js";
 
 const app = new cdk.App();
 
@@ -77,3 +78,9 @@ const alerting = new AlertingStack(app, "secdash-alerting", {
   investigationsTableName: pipeline.investigationsTableName,
 });
 alerting.addDependency(pipeline);
+
+// --- Time-boxed PoC: CloudTrail via CloudWatch OCSF/S3 Tables ---
+// Opt-in only, so routine `cdk deploy --all` never creates or touches it.
+if (process.env.IRONE_CW_POC === "1") {
+  new CloudWatchPocStack(app, "secdash-cloudwatch-poc", { env });
+}
