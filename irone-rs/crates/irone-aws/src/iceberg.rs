@@ -50,6 +50,15 @@ use crate::error::{AwsError, parse_s3_location};
 enum ArrowRowFilter {
     /// Filter rows where a top-level int column equals a specific value.
     IntEquals { column: String, value: i32 },
+    /// Keep rows whose top-level timestamp column falls in `[start_us, end_us)`
+    /// (microseconds since the epoch, UTC). Iceberg's `time_dt` predicate only
+    /// prunes whole files, and Security Lake files are partitioned by *day*, so
+    /// without this a 60-minute detection window scanned the entire day.
+    TimeRange {
+        column: String,
+        start_us: i64,
+        end_us: i64,
+    },
     /// Filter rows where a nested string column equals a specific value.
     NestedStringEquals { path: Vec<String>, value: String },
     /// Filter rows where a nested string column matches any of the given values.
@@ -88,6 +97,12 @@ impl ArrowRowFilter {
     /// Compute a boolean mask for filtering a `RecordBatch`.
     fn compute_mask(&self, batch: &RecordBatch) -> Result<BooleanArray, AwsError> {
         match self {
+            Self::TimeRange {
+                column,
+                start_us,
+                end_us,
+            } => compute_time_range_mask(batch, column, *start_us, *end_us),
+
             Self::IntEquals { column, value } => {
                 let col_idx = batch.schema().index_of(column).map_err(|_| {
                     AwsError::QueryFailed(format!("filter column '{column}' not found in batch"))
@@ -180,43 +195,6 @@ impl ArrowRowFilter {
         }
     }
 
-    /// Collect the top-level column names this filter needs.
-    ///
-    /// For nested paths like `["actor", "user", "name"]`, returns `"actor"` —
-    /// the Parquet reader needs the top-level struct column to decompress.
-    fn required_columns(&self) -> Vec<String> {
-        let mut cols = Vec::new();
-        self.collect_columns(&mut cols);
-        cols.sort();
-        cols.dedup();
-        cols
-    }
-
-    fn collect_columns(&self, out: &mut Vec<String>) {
-        match self {
-            Self::IntEquals { column, .. } => out.push(column.clone()),
-            Self::NestedStringEquals { path, .. }
-            | Self::NestedStringIn { path, .. }
-            | Self::NestedStringContains { path, .. }
-            | Self::NestedStringNotEquals { path, .. }
-            | Self::NestedIntEquals { path, .. } => {
-                if let Some(root) = path.first() {
-                    out.push(root.clone());
-                }
-            }
-            Self::ListContains { list_path, .. } | Self::ListContainsAny { list_path, .. } => {
-                if let Some(root) = list_path.first() {
-                    out.push(root.clone());
-                }
-            }
-            Self::Or(filters) | Self::And(filters) => {
-                for f in filters {
-                    f.collect_columns(out);
-                }
-            }
-        }
-    }
-
     /// Apply this filter to a `RecordBatch`, returning only matching rows.
     fn apply(&self, batch: &RecordBatch) -> Result<RecordBatch, AwsError> {
         let mask = self.compute_mask(batch)?;
@@ -301,6 +279,40 @@ fn resolve_nested_int_mask(
         }
     };
     Ok(BooleanArray::from(bits))
+}
+
+/// Row mask for `start_us <= column < end_us`, whatever the column's timestamp
+/// unit. Null timestamps are excluded.
+fn compute_time_range_mask(
+    batch: &RecordBatch,
+    column: &str,
+    start_us: i64,
+    end_us: i64,
+) -> Result<BooleanArray, AwsError> {
+    let col_idx = batch
+        .schema()
+        .index_of(column)
+        .map_err(|e| AwsError::QueryFailed(format!("time column '{column}' not found: {e}")))?;
+    let col = batch.column(col_idx);
+    let tz = match col.data_type() {
+        DataType::Timestamp(_, tz) => tz.clone(),
+        other => {
+            return Err(AwsError::QueryFailed(format!(
+                "time column '{column}' has non-timestamp type {other}"
+            )));
+        }
+    };
+    let as_us = arrow_cast::cast(
+        col,
+        &DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, tz),
+    )
+    .and_then(|c| arrow_cast::cast(&c, &DataType::Int64))
+    .map_err(|e| AwsError::QueryFailed(format!("failed to normalise '{column}': {e}")))?;
+    let micros = as_us.as_primitive::<arrow_array::types::Int64Type>();
+    Ok(micros
+        .iter()
+        .map(|v| Some(v.is_some_and(|t| t >= start_us && t < end_us)))
+        .collect())
 }
 
 /// Traverse nested `StructArray` columns to resolve a string leaf.
@@ -815,10 +827,17 @@ impl IcebergConnector {
             })?;
 
             let decode_start = std::time::Instant::now();
-            let projection = row_filter.as_ref().map(ArrowRowFilter::required_columns);
-            let proj_count = projection.as_ref().map_or(0, Vec::len);
-            let batches =
-                read_parquet_bytes(parquet_bytes, row_limit - total_rows, projection.as_deref())?;
+            // Decode every column. Projecting to the row filter's columns
+            // (2026-04-05) looked free while each rule pushed its own filters,
+            // but the shared scan cache (2026-04-11) scans with only the
+            // class_uid filter — so rows came back holding nothing but
+            // class_uid, every rule's in-memory filters saw missing fields,
+            // and no detection fired for eight months. Callers need the
+            // whole event (rule filters, alert samples, investigation
+            // entities), not just the columns used to select it.
+            let projection: Option<&[String]> = None;
+            let proj_count = 0_usize;
+            let batches = read_parquet_bytes(parquet_bytes, row_limit - total_rows, projection)?;
             let decode_ms = decode_start.elapsed().as_secs_f64() * 1000.0;
 
             let filter_start = std::time::Instant::now();
@@ -858,6 +877,16 @@ impl IcebergConnector {
         );
         tracing::Span::current().record("total_rows", total_rows);
         Ok((total_rows, all_batches))
+    }
+
+    /// Row-level counterpart of [`Self::time_range_predicate`]: the predicate
+    /// prunes files, this filters rows inside them.
+    fn time_range_row_filter(start: &DateTime<Utc>, end: &DateTime<Utc>) -> ArrowRowFilter {
+        ArrowRowFilter::TimeRange {
+            column: "time_dt".into(),
+            start_us: start.timestamp_micros(),
+            end_us: end.timestamp_micros(),
+        }
     }
 
     /// Build a time-range predicate for `time_dt` column.
@@ -917,10 +946,11 @@ impl IcebergConnector {
             value: event_class.class_uid() as i32,
         };
 
+        let time_filter = Self::time_range_row_filter(&start, &end);
         let row_filter = if let Some(extra) = filters.and_then(column_filters_to_arrow) {
-            ArrowRowFilter::And(vec![class_filter, extra])
+            ArrowRowFilter::And(vec![class_filter, time_filter, extra])
         } else {
-            class_filter
+            ArrowRowFilter::And(vec![class_filter, time_filter])
         };
 
         let (total_rows, batches) = self
@@ -1073,7 +1103,8 @@ impl DataConnector for IcebergConnector {
             }
         };
 
-        match self.execute_scan(scan, Some(1), None).await {
+        let time_filter = Self::time_range_row_filter(&one_hour_ago, &now);
+        match self.execute_scan(scan, Some(1), Some(time_filter)).await {
             Ok(qr) => {
                 let latency = start.elapsed().as_secs_f64();
                 let healthy = !qr.is_empty();
@@ -1151,10 +1182,11 @@ impl SecurityLakeQueries for IcebergConnector {
             value: event_class.class_uid() as i32,
         };
 
+        let time_filter = Self::time_range_row_filter(&start, &end);
         let row_filter = if let Some(extra) = filters.and_then(column_filters_to_arrow) {
-            ArrowRowFilter::And(vec![class_filter, extra])
+            ArrowRowFilter::And(vec![class_filter, time_filter, extra])
         } else {
-            class_filter
+            ArrowRowFilter::And(vec![class_filter, time_filter])
         };
 
         self.execute_scan(scan, Some(limit), Some(row_filter))
@@ -1293,7 +1325,11 @@ impl SecurityLakeQueries for IcebergConnector {
             .map_err(|e| SecurityLakeError::QueryFailed(e.to_string()))?;
 
         let qr = self
-            .execute_scan(scan, Some(10_000), None)
+            .execute_scan(
+                scan,
+                Some(10_000),
+                Some(Self::time_range_row_filter(&start, &end)),
+            )
             .await
             .map_err(|e| SecurityLakeError::QueryFailed(e.to_string()))?;
 
@@ -2042,46 +2078,67 @@ mod tests {
         assert_eq!(filtered.num_rows(), 2); // null + alice
     }
 
-    #[test]
-    fn required_columns_from_filter() {
-        let filter = ArrowRowFilter::And(vec![
-            ArrowRowFilter::IntEquals {
-                column: "class_uid".into(),
-                value: 6003,
-            },
-            ArrowRowFilter::NestedStringEquals {
-                path: vec!["actor".into(), "user".into(), "name".into()],
-                value: "root".into(),
-            },
-            ArrowRowFilter::NestedStringContains {
-                path: vec!["api".into(), "operation".into()],
-                value: "Policy".into(),
-            },
-            ArrowRowFilter::NestedStringNotEquals {
-                path: vec!["src_endpoint".into(), "ip".into()],
-                value: "10.0.0.1".into(),
-            },
-        ]);
-
-        let cols = filter.required_columns();
-        assert_eq!(cols, vec!["actor", "api", "class_uid", "src_endpoint"]);
+    fn ts_batch(values: Vec<Option<i64>>, unit_ms: bool) -> RecordBatch {
+        use arrow_array::{TimestampMicrosecondArray, TimestampMillisecondArray};
+        use arrow_schema::{Field, Schema, TimeUnit};
+        use std::sync::Arc;
+        let (arr, unit): (arrow_array::ArrayRef, TimeUnit) = if unit_ms {
+            (
+                Arc::new(TimestampMillisecondArray::from(values).with_timezone("UTC")),
+                TimeUnit::Millisecond,
+            )
+        } else {
+            (
+                Arc::new(TimestampMicrosecondArray::from(values).with_timezone("UTC")),
+                TimeUnit::Microsecond,
+            )
+        };
+        let schema = Schema::new(vec![Field::new(
+            "time_dt",
+            DataType::Timestamp(unit, Some("UTC".into())),
+            true,
+        )]);
+        RecordBatch::try_new(Arc::new(schema), vec![arr]).unwrap()
     }
 
     #[test]
-    fn required_columns_deduplicates() {
-        let filter = ArrowRowFilter::And(vec![
-            ArrowRowFilter::NestedStringEquals {
-                path: vec!["actor".into(), "user".into(), "name".into()],
-                value: "alice".into(),
-            },
-            ArrowRowFilter::NestedStringEquals {
-                path: vec!["actor".into(), "user".into(), "type".into()],
-                value: "IAMUser".into(),
-            },
-        ]);
+    fn time_range_filter_is_half_open_and_drops_nulls() {
+        // [1000us, 2000us): 999 out, 1000 in, 1999 in, 2000 out, null out.
+        let batch = ts_batch(
+            vec![Some(999), Some(1000), Some(1999), Some(2000), None],
+            false,
+        );
+        let f = ArrowRowFilter::TimeRange {
+            column: "time_dt".into(),
+            start_us: 1000,
+            end_us: 2000,
+        };
+        assert_eq!(f.apply(&batch).unwrap().num_rows(), 2);
+    }
 
-        let cols = filter.required_columns();
-        assert_eq!(cols, vec!["actor"]); // deduplicated
+    #[test]
+    fn time_range_filter_normalises_millisecond_columns() {
+        // 1 ms = 1000 us: only the 1 ms row falls in [1000us, 2000us).
+        let batch = ts_batch(vec![Some(0), Some(1), Some(2)], true);
+        let f = ArrowRowFilter::TimeRange {
+            column: "time_dt".into(),
+            start_us: 1000,
+            end_us: 2000,
+        };
+        assert_eq!(f.apply(&batch).unwrap().num_rows(), 1);
+    }
+
+    #[test]
+    fn hourly_window_excludes_earlier_rows_from_the_same_day_file() {
+        // Regression: Security Lake files are day-partitioned, so a file
+        // pruned in by the 60-minute predicate still holds the whole day.
+        let end = Utc::now();
+        let start = end - chrono::Duration::minutes(60);
+        let in_window = (end - chrono::Duration::minutes(5)).timestamp_micros();
+        let earlier = (end - chrono::Duration::hours(6)).timestamp_micros();
+        let batch = ts_batch(vec![Some(earlier), Some(in_window)], false);
+        let f = IcebergConnector::time_range_row_filter(&start, &end);
+        assert_eq!(f.apply(&batch).unwrap().num_rows(), 1);
     }
 
     #[test]
