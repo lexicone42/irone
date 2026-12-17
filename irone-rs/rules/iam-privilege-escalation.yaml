@@ -29,6 +29,8 @@ filters:
       - CreatePolicyVersion
       - AttachGroupPolicy
       - PutGroupPolicy
+      - SetDefaultPolicyVersion
+      - AddUserToGroup
   - field: status
     equals: Success
 

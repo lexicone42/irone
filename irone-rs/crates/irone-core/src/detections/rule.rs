@@ -200,6 +200,10 @@ pub enum FilterOp {
     Equals(String),
     NotEquals(String),
     Contains(String),
+    /// Exclusion by substring. Like `NotEquals`, a missing field passes —
+    /// rules use this to carve out known actors (e.g. the CDK deploy role or
+    /// a synthetic canary) by name, without embedding account IDs.
+    NotContains(String),
     In(Vec<String>),
     Regex(Regex),
 }
@@ -214,6 +218,7 @@ impl FieldFilter {
             FilterOp::Equals(expected) => str_val.is_some_and(|s| s == expected),
             FilterOp::NotEquals(expected) => str_val.is_none_or(|s| s != expected),
             FilterOp::Contains(needle) => str_val.is_some_and(|s| s.contains(needle.as_str())),
+            FilterOp::NotContains(needle) => str_val.is_none_or(|s| !s.contains(needle.as_str())),
             FilterOp::In(values) => str_val.is_some_and(|s| values.iter().any(|v| v == s)),
             FilterOp::Regex(re) => str_val.is_some_and(|s| re.is_match(s)),
         }
@@ -721,6 +726,23 @@ mod tests {
     }
 
     #[test]
+    fn field_filter_not_contains() {
+        let f = FieldFilter {
+            field: "actor.session.issuer".into(),
+            op: FilterOp::NotContains("cdk-hnb659fds-cfn-exec-role".into()),
+        };
+        let cdk = json_row!("actor.session.issuer" => "arn:aws:iam::123456789012:role/cdk-hnb659fds-cfn-exec-role-123456789012-us-west-2");
+        let other = json_row!("actor.session.issuer" => "arn:aws:iam::123456789012:role/attacker");
+        let missing = json_row!("api.operation" => "UpdateFunctionCode20150331v2");
+        assert!(!f.matches(&cdk), "the excluded actor must not match");
+        assert!(f.matches(&other), "any other actor matches");
+        assert!(
+            f.matches(&missing),
+            "a missing field passes, mirroring not_equals"
+        );
+    }
+
+    #[test]
     fn field_filter_regex() {
         let filter = FieldFilter {
             field: "user".into(),
@@ -1078,6 +1100,12 @@ threshold: 1
                 Just("GE".to_string())
             ])
             .prop_map(FilterOp::Contains),
+            (prop_oneof![
+                Just("ali".to_string()),
+                Just("bo".to_string()),
+                Just("ok".to_string())
+            ])
+            .prop_map(FilterOp::NotContains),
         ];
         (field, op).prop_map(|(field, op)| FieldFilter { field, op })
     }

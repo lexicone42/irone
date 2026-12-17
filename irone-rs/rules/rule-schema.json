@@ -152,6 +152,10 @@
             "type": "string",
             "description": "Substring match (pushdown)."
           },
+          "not_contains": {
+            "type": "string",
+            "description": "Exclusion by substring; values not containing this pass, and a missing field passes. Evaluated post-query in Rust (no pushdown)."
+          },
           "in": {
             "type": "array",
             "items": {"type": "string"},
@@ -166,6 +170,7 @@
           {"required": ["equals"]},
           {"required": ["not_equals"]},
           {"required": ["contains"]},
+          {"required": ["not_contains"]},
           {"required": ["in"]},
           {"required": ["regex"]}
         ]

@@ -1,0 +1,82 @@
+id: detect-lambda-function-code-modified
+name: Lambda Function Code or Configuration Modified
+description: >
+  Detects a single Lambda code or configuration update made outside the CDK
+  deploy role. In the November 2025 intrusion analysed by Sysdig, the attacker
+  reached admin in about eight minutes by rewriting ONE function whose
+  execution role was over-privileged, then invoking it. The bulk rule
+  (detect-lambda-layer-backdoor, threshold 10) is tuned for mass layer
+  injection and never fires on that pattern. Expect hits from manual deploys
+  (deploy_rust_lambda.sh runs as an IAM user); severity is medium so they
+  read as an audit trail, not a page.
+author: irone contributors
+severity: medium
+event_class: api_activity
+limit: 1000
+threshold: 1
+tags:
+  - lambda
+  - execution
+  - privilege-escalation
+mitre_attack:
+  - T1525
+  - T1648
+references:
+  - https://www.sysdig.com/blog/ai-assisted-cloud-intrusion-achieves-admin-access-in-8-minutes
+  - https://labs.cloudsecurityalliance.org/research/csa-research-note-ai-assisted-cloud-intrusion-8min-admin-acc/
+  - https://attack.mitre.org/techniques/T1648/
+data_sources:
+  - cloudtrail
+filters:
+  - field: api.operation
+    in:
+      - UpdateFunctionCode20150331v2
+      - UpdateFunctionCode
+      - UpdateFunctionConfiguration20150331v2
+      - UpdateFunctionConfiguration
+  - field: api.service.name
+    equals: lambda.amazonaws.com
+  - field: status
+    equals: Success
+  - field: actor.session.issuer
+    not_contains: cdk-hnb659fds-cfn-exec-role
+
+test_cases:
+  - name: triggers on a single code update by an assumed role
+    events:
+      - api.operation: UpdateFunctionCode20150331v2
+        api.service.name: lambda.amazonaws.com
+        status: Success
+        actor.session.issuer: arn:aws:iam::123456789012:role/overprivileged-lambda-role
+    expected:
+      triggered: true
+      match_count: 1
+
+  - name: triggers on a configuration update by an IAM user
+    events:
+      - api.operation: UpdateFunctionConfiguration20150331v2
+        api.service.name: lambda.amazonaws.com
+        status: Success
+        actor.user.type: IAMUser
+    expected:
+      triggered: true
+      match_count: 1
+
+  - name: ignores CDK deployments
+    events:
+      - api.operation: UpdateFunctionCode20150331v2
+        api.service.name: lambda.amazonaws.com
+        status: Success
+        actor.session.issuer: arn:aws:iam::123456789012:role/cdk-hnb659fds-cfn-exec-role-123456789012-us-west-2
+    expected:
+      triggered: false
+      match_count: 0
+
+  - name: ignores read-only calls
+    events:
+      - api.operation: GetFunction20150331v2
+        api.service.name: lambda.amazonaws.com
+        status: Success
+    expected:
+      triggered: false
+      match_count: 0
