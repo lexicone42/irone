@@ -88,10 +88,17 @@ fn parse_events(
         let mut row = serde_json::Map::new();
         for (k, v) in event_map {
             let key_str = k.as_str().ok_or("Event keys must be strings")?.to_string();
-            // Convert all values to JSON strings for filter compatibility
+            // Numbers stay numbers, as they are in a real event: turning them
+            // into strings here hid that filters could not match an integer
+            // column. Other scalars become strings.
             let val_str = match v {
                 serde_yaml::Value::String(s) => Value::String(s.clone()),
-                serde_yaml::Value::Number(n) => Value::String(n.to_string()),
+                serde_yaml::Value::Number(n) => n
+                    .as_i64()
+                    .map(Value::from)
+                    .or_else(|| n.as_u64().map(Value::from))
+                    .or_else(|| n.as_f64().map(Value::from))
+                    .unwrap_or_else(|| Value::String(n.to_string())),
                 serde_yaml::Value::Bool(b) => Value::String(b.to_string()),
                 _ => Value::String(format!("{v:?}")),
             };
