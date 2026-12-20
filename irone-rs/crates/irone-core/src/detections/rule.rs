@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use chrono::{DateTime, NaiveDateTime, Utc};
@@ -214,8 +215,16 @@ impl FieldFilter {
     /// Test whether a single OCSF event row matches this filter.
     #[must_use]
     pub fn matches(&self, row: &serde_json::Map<String, Value>) -> bool {
-        let val = get_nested_value(row, &self.field);
-        let str_val = val.and_then(|v| v.as_str());
+        // A number compares as its text form. Integer columns such as
+        // `rcode_id` and `severity_id` arrive as JSON numbers, and rules
+        // write `equals: "3"`: comparing only strings made those rules
+        // unable to match any real event.
+        let text: Option<Cow<'_, str>> = match get_nested_value(row, &self.field) {
+            Some(Value::String(s)) => Some(Cow::Borrowed(s.as_str())),
+            Some(Value::Number(n)) => Some(Cow::Owned(n.to_string())),
+            _ => None,
+        };
+        let str_val = text.as_deref();
         match &self.op {
             FilterOp::Equals(expected) => str_val.is_some_and(|s| s == expected),
             FilterOp::NotEquals(expected) => str_val.is_none_or(|s| s != expected),
@@ -755,6 +764,37 @@ mod tests {
     }
 
     #[test]
+    fn field_filter_compares_a_number_as_its_text() {
+        let mut row = serde_json::Map::new();
+        row.insert("rcode_id".into(), serde_json::json!(3));
+        row.insert(
+            "traffic".into(),
+            serde_json::json!({ "bytes": 1_234_567_890_u64 }),
+        );
+        row.insert("ratio".into(), serde_json::json!(1.5));
+        row.insert("flag".into(), serde_json::json!(true));
+        let on = |field: &str, op: FilterOp| {
+            FieldFilter {
+                field: field.into(),
+                op,
+            }
+            .matches(&row)
+        };
+        assert!(on("rcode_id", FilterOp::Equals("3".into())));
+        assert!(!on("rcode_id", FilterOp::Equals("30".into())));
+        assert!(!on("rcode_id", FilterOp::NotEquals("3".into())));
+        assert!(on("rcode_id", FilterOp::In(vec!["0".into(), "3".into()])));
+        assert!(on(
+            "traffic.bytes",
+            FilterOp::Regex(Regex::new("^[0-9]{9,}").unwrap())
+        ));
+        assert!(on("ratio", FilterOp::Equals("1.5".into())));
+        // Booleans, arrays and objects still count as having no text.
+        assert!(!on("flag", FilterOp::Equals("true".into())));
+        assert!(on("flag", FilterOp::NotEquals("true".into())));
+    }
+
+    #[test]
     fn field_filter_regex() {
         let filter = FieldFilter {
             field: "user".into(),
@@ -960,22 +1000,26 @@ threshold: 1
         }
     }
 
-    // SE-6: Filters only match string values. Numeric JSON values are invisible.
-    // Property: Equals("5") never matches a row where the field is the number 5.
+    // SE-6, reversed on 2026-12-19. Filters used to see only string values, so
+    // Equals("5") never matched the number 5. Integer columns such as
+    // severity_id arrive as numbers, so rules written that way could not fire.
+    // Property now: a number compares as its text form.
     #[test]
-    fn equals_filter_does_not_match_numeric_json_value() {
+    fn equals_filter_matches_a_numeric_json_value_by_its_text() {
         use serde_json::json;
         let filter = FieldFilter {
             field: "severity_id".into(),
             op: FilterOp::Equals("5".into()),
         };
-        // Numeric value — as_str() returns None
         let row: serde_json::Map<String, Value> =
             serde_json::from_value(json!({"severity_id": 5})).unwrap();
         assert!(
-            !filter.matches(&row),
-            "String filter should not match numeric JSON value"
+            filter.matches(&row),
+            "the number 5 should match the text \"5\""
         );
+        let other: serde_json::Map<String, Value> =
+            serde_json::from_value(json!({"severity_id": 50})).unwrap();
+        assert!(!filter.matches(&other));
 
         // String value — this one matches
         let row_str: serde_json::Map<String, Value> =

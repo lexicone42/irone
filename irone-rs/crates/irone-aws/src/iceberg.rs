@@ -356,6 +356,19 @@ fn resolve_nested_string_column(
                 })?;
             Ok(arr.clone())
         }
+        dt if dt.is_integer() => {
+            // Rules compare integer columns such as `rcode_id` with text
+            // ("3"), as the in-memory filters and the equality mask do.
+            let casted = arrow_cast::cast(&leaf, &DataType::Utf8)
+                .map_err(|e| AwsError::QueryFailed(format!("{dt:?}→Utf8 cast failed: {e}")))?;
+            let arr = casted
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .ok_or_else(|| {
+                    AwsError::QueryFailed("downcast to StringArray after int cast failed".into())
+                })?;
+            Ok(arr.clone())
+        }
         dt => Err(AwsError::QueryFailed(format!(
             "expected string column at end of path, got {dt:?}"
         ))),
@@ -2139,6 +2152,48 @@ mod tests {
         let batch = ts_batch(vec![Some(earlier), Some(in_window)], false);
         let f = IcebergConnector::time_range_row_filter(&start, &end);
         assert_eq!(f.apply(&batch).unwrap().num_rows(), 1);
+    }
+
+    #[test]
+    fn string_filters_read_an_integer_column_as_text() {
+        use arrow_array::Int32Array;
+        use arrow_schema::{Field, Schema};
+        use std::sync::Arc;
+        let schema = Schema::new(vec![Field::new("rcode_id", DataType::Int32, true)]);
+        let batch = RecordBatch::try_new(
+            Arc::new(schema),
+            vec![Arc::new(Int32Array::from(vec![
+                Some(0),
+                Some(3),
+                None,
+                Some(30),
+            ]))],
+        )
+        .unwrap();
+        let path = vec!["rcode_id".to_string()];
+        let rows = |f: ArrowRowFilter| f.apply(&batch).unwrap().num_rows();
+        assert_eq!(
+            rows(ArrowRowFilter::NestedStringEquals {
+                path: path.clone(),
+                value: "3".into()
+            }),
+            1
+        );
+        assert_eq!(
+            rows(ArrowRowFilter::NestedStringContains {
+                path: path.clone(),
+                value: "3".into()
+            }),
+            2
+        );
+        // A null is not equal to anything, so it passes not_equals.
+        assert_eq!(
+            rows(ArrowRowFilter::NestedStringNotEquals {
+                path,
+                value: "3".into()
+            }),
+            3
+        );
     }
 
     #[test]
