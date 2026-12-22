@@ -22,6 +22,10 @@ pub struct DetectionRunner {
     rules: HashMap<String, Box<dyn DetectionRule>>,
 }
 
+/// The rows of one shared event-class scan and the milliseconds it took, or
+/// why it failed.
+type ClassScan = Result<(QueryResult, f64), String>;
+
 impl DetectionRunner {
     /// Create an empty runner.
     #[must_use]
@@ -111,24 +115,39 @@ impl DetectionRunner {
                     );
                     connector.query(sql).await.map_err(|e| e.to_string())
                 }
-                DetectionQuery::Ocsf { event_class, limit } => {
+                DetectionQuery::Ocsf {
+                    event_classes,
+                    limit,
+                } => {
                     let cf = if pushdown_filters.is_empty() {
                         None
                     } else {
                         Some(pushdown_filters.as_slice())
                     };
-                    debug!(
-                        rule_id,
-                        event_class = %event_class,
-                        limit,
-                        pushdown = pushdown_filters.len(),
-                        post_filter = post_filters.len(),
-                        "Executing OCSF detection query"
-                    );
-                    connector
-                        .query_by_event_class(*event_class, start, end, *limit, cf)
-                        .await
-                        .map_err(|e| e.to_string())
+                    // One query per class, and the rows of all of them together.
+                    let mut parts = Vec::with_capacity(event_classes.len());
+                    for event_class in event_classes {
+                        debug!(
+                            rule_id,
+                            event_class = %event_class,
+                            limit,
+                            pushdown = pushdown_filters.len(),
+                            post_filter = post_filters.len(),
+                            "Executing OCSF detection query"
+                        );
+                        match connector
+                            .query_by_event_class(*event_class, start, end, *limit, cf)
+                            .await
+                        {
+                            Ok(part) => parts.push(part),
+                            Err(e) => return Err(e.to_string()),
+                        }
+                    }
+                    if parts.len() == 1 {
+                        Ok(parts.remove(0))
+                    } else {
+                        Ok(QueryResult::concat(parts))
+                    }
                 }
             }
         };
@@ -244,10 +263,10 @@ impl DetectionRunner {
         let wall_timer = Instant::now();
         let total = rule_ids.len();
 
-        // Partition rules: OCSF rules get grouped by event_class for the
-        // scan cache, non-OCSF rules run individually through run_rule.
-        // We need the max limit per group so every rule gets at least its
-        let mut ocsf_groups: HashMap<OCSFEventClass, (usize, Vec<String>)> = HashMap::new();
+        // Partition rules: OCSF rules are grouped by the event classes that
+        // they read, for the scan cache. Non-OCSF rules run individually
+        // through run_rule.
+        let mut ocsf_groups: HashMap<Vec<OCSFEventClass>, Vec<String>> = HashMap::new();
         let mut individual_rule_ids: Vec<String> = Vec::new();
 
         for id in rule_ids {
@@ -255,45 +274,49 @@ impl DetectionRunner {
                 continue;
             };
             match rule.ocsf_group_key() {
-                Some((event_class, _per_rule_limit)) => {
-                    ocsf_groups
-                        .entry(event_class)
-                        .or_insert_with(|| (Self::SHARED_SCAN_LIMIT, Vec::new()))
-                        .1
-                        .push(id);
+                Some((event_classes, _per_rule_limit)) => {
+                    ocsf_groups.entry(event_classes).or_default().push(id);
                 }
                 None => individual_rule_ids.push(id),
             }
         }
 
+        // Each class is scanned once, however many groups read it.
+        let mut scan_classes: Vec<OCSFEventClass> = ocsf_groups.keys().flatten().copied().collect();
+        scan_classes.sort_by_key(|class| class.class_uid());
+        scan_classes.dedup();
+
         info!(
             ocsf_groups = ocsf_groups.len(),
+            scans = scan_classes.len(),
             individual = individual_rule_ids.len(),
             "partitioned rules for scan cache"
         );
 
-        // Run OCSF groups in parallel. Different event_classes query
+        // Run the scans in parallel. Different event classes query
         // different partitions so they don't contend on the same
         // underlying data — buffer_unordered is safe here.
-        let group_entries: Vec<_> = ocsf_groups.into_iter().collect();
-        let group_results: Vec<DetectionResult> = stream::iter(group_entries)
-            .map(|(event_class, (limit, ids))| async move {
-                self.run_ocsf_group(
-                    event_class,
-                    limit,
-                    ids,
-                    connector,
-                    start,
-                    end,
-                    lookback_minutes,
-                )
-                .await
+        let scans: HashMap<OCSFEventClass, ClassScan> = stream::iter(scan_classes)
+            .map(|event_class| async move {
+                let scan = self
+                    .scan_event_class(
+                        event_class,
+                        Self::SHARED_SCAN_LIMIT,
+                        connector,
+                        start,
+                        end,
+                        lookback_minutes,
+                    )
+                    .await;
+                (event_class, scan)
             })
             .buffer_unordered(MAX_CONCURRENT)
-            .collect::<Vec<Vec<DetectionResult>>>()
-            .await
+            .collect()
+            .await;
+
+        let group_results: Vec<DetectionResult> = ocsf_groups
             .into_iter()
-            .flatten()
+            .flat_map(|(event_classes, ids)| self.evaluate_ocsf_group(&event_classes, ids, &scans))
             .collect();
 
         // Non-OCSF rules still go through the per-rule path with
@@ -332,98 +355,126 @@ impl DetectionRunner {
         results
     }
 
-    /// Execute all rules sharing an OCSF `event_class` against a single
-    /// cached scan result.
+    /// Scan one OCSF event class for the rules that share it.
     ///
     /// The scan issues `query_by_event_class` with no rule-specific
     /// pushdown — just the `class_uid` and `time_dt` predicates that are
     /// always part of the OCSF query path. Each rule then applies its own
     /// `FieldFilter`s (including what would normally be pushdown filters)
     /// to the shared `QueryResult` in memory.
-    ///
-    /// Timing attribution: every rule in the group reports a total
-    /// `execution_time_ms` of `scan_time_ms + rule_filter_time_ms`, so
-    /// per-rule metrics remain meaningful even though the scan is shared.
-    #[allow(clippy::too_many_arguments)]
-    async fn run_ocsf_group<C: DataConnector + SecurityLakeQueries>(
+    async fn scan_event_class<C: DataConnector + SecurityLakeQueries>(
         &self,
         event_class: OCSFEventClass,
         limit: usize,
-        rule_ids: Vec<String>,
         connector: &C,
         start: Option<DateTime<Utc>>,
         end: Option<DateTime<Utc>>,
         lookback_minutes: i64,
-    ) -> Vec<DetectionResult> {
+    ) -> ClassScan {
         let end = end.unwrap_or_else(Utc::now);
         let start = start.unwrap_or_else(|| end - Duration::minutes(lookback_minutes));
         let scan_timer = Instant::now();
 
         debug!(
             event_class = %event_class,
-            group_size = rule_ids.len(),
             limit,
             "Executing shared OCSF scan"
         );
 
         let query_future = connector.query_by_event_class(event_class, start, end, limit, None);
-        let shared_qr = match tokio::time::timeout(Self::QUERY_TIMEOUT, query_future).await {
+        let rows = match tokio::time::timeout(Self::QUERY_TIMEOUT, query_future).await {
             Ok(Ok(qr)) => qr,
             Ok(Err(e)) => {
                 let err_msg = e.to_string();
                 warn!(
                     event_class = %event_class,
                     error = %err_msg,
-                    "shared OCSF scan failed — erroring all rules in group"
+                    "shared OCSF scan failed — erroring all rules that read it"
                 );
-                return rule_ids
-                    .into_iter()
-                    .filter_map(|id| {
-                        let rule = self.rules.get(&id)?;
-                        Some(DetectionResult::error(&id, rule.name(), &err_msg))
-                    })
-                    .collect();
+                return Err(err_msg);
             }
             Err(_) => {
                 warn!(
                     event_class = %event_class,
-                    "shared OCSF scan timed out after 30s — erroring all rules in group"
+                    "shared OCSF scan timed out after 30s — erroring all rules that read it"
                 );
-                return rule_ids
-                    .into_iter()
-                    .filter_map(|id| {
-                        let rule = self.rules.get(&id)?;
-                        Some(DetectionResult::error(
-                            &id,
-                            rule.name(),
-                            "Query timed out after 30 seconds",
-                        ))
-                    })
-                    .collect();
+                return Err("Query timed out after 30 seconds".to_string());
             }
         };
 
         let scan_ms = scan_timer.elapsed().as_secs_f64() * 1000.0;
-        let scan_row_count = shared_qr.len();
         info!(
             event_class = %event_class,
-            group_size = rule_ids.len(),
-            scan_rows = scan_row_count,
+            scan_rows = rows.len(),
             scan_ms,
             "shared OCSF scan complete"
         );
+        Ok((rows, scan_ms))
+    }
+
+    /// Evaluate the rules that read the same event classes against the
+    /// cached scans of those classes. A rule that reads several classes
+    /// sees the rows of all of them together. If any of its scans failed,
+    /// the rule reports that error.
+    ///
+    /// Timing attribution: every rule in the group reports a total
+    /// `execution_time_ms` of `scan_time_ms + rule_filter_time_ms`, so
+    /// per-rule metrics remain meaningful even though the scan is shared.
+    /// The scans run in parallel, so the scan time of several classes is
+    /// that of the slowest.
+    fn evaluate_ocsf_group(
+        &self,
+        event_classes: &[OCSFEventClass],
+        rule_ids: Vec<String>,
+        scans: &HashMap<OCSFEventClass, ClassScan>,
+    ) -> Vec<DetectionResult> {
+        let mut parts: Vec<&QueryResult> = Vec::with_capacity(event_classes.len());
+        let mut scan_ms: f64 = 0.0;
+        let mut failure: Option<&str> = None;
+        for event_class in event_classes {
+            match scans.get(event_class) {
+                Some(Ok((rows, ms))) => {
+                    parts.push(rows);
+                    scan_ms = scan_ms.max(*ms);
+                }
+                Some(Err(err_msg)) => failure = Some(err_msg),
+                None => failure = Some("event class was not scanned"),
+            }
+        }
+        if let Some(err_msg) = failure {
+            return rule_ids
+                .into_iter()
+                .filter_map(|id| {
+                    let rule = self.rules.get(&id)?;
+                    Some(DetectionResult::error(&id, rule.name(), err_msg))
+                })
+                .collect();
+        }
+
+        let scan_row_count: usize = parts.iter().map(|part| part.len()).sum();
 
         // For each rule in the group, apply its own filters against the
-        // shared scan and evaluate independently.
+        // shared scans and evaluate independently. A rule that reads one
+        // class reads the scan where it is. For several classes the rows
+        // that pass in each are joined, so a scan is copied only for a
+        // rule that has no filters.
         rule_ids
             .into_iter()
             .filter_map(|id| {
                 let rule = self.rules.get(&id)?;
                 let filter_timer = Instant::now();
-                let filtered = apply_filters(&shared_qr, rule.filters());
-                let eval_qr: &QueryResult = filtered.as_ref().unwrap_or(&shared_qr);
-
-                let mut result = rule.evaluate(eval_qr);
+                let mut result = if let [only] = parts.as_slice() {
+                    let filtered = apply_filters(only, rule.filters());
+                    rule.evaluate(filtered.as_ref().unwrap_or(only))
+                } else {
+                    let passing: Vec<QueryResult> = parts
+                        .iter()
+                        .map(|part| {
+                            apply_filters(part, rule.filters()).unwrap_or_else(|| (*part).clone())
+                        })
+                        .collect();
+                    rule.evaluate(&QueryResult::concat(passing))
+                };
                 let filter_ms = filter_timer.elapsed().as_secs_f64() * 1000.0;
                 result.execution_time_ms = scan_ms + filter_ms;
 
@@ -526,9 +577,21 @@ fn load_yaml_rules(
             .as_mapping()
             .ok_or("Rule definition must be a mapping")?;
 
-        let event_class_str = map
-            .get(yaml_key("event_class"))
-            .and_then(serde_yaml::Value::as_str);
+        // `event_class` is one class, or a list of them.
+        let event_class_names: Option<Vec<&str>> = match map.get(yaml_key("event_class")) {
+            Some(serde_yaml::Value::String(name)) => Some(vec![name.as_str()]),
+            Some(serde_yaml::Value::Sequence(names)) => Some(
+                names
+                    .iter()
+                    .map(|name| {
+                        name.as_str()
+                            .ok_or("event_class must be a class or a list of classes")
+                    })
+                    .collect::<Result<Vec<&str>, _>>()?,
+            ),
+            Some(_) => return Err("event_class must be a class or a list of classes".into()),
+            None => None,
+        };
         let has_queries = map.contains_key(yaml_key("queries"));
         let log_type = map
             .get(yaml_key("log_type"))
@@ -550,10 +613,20 @@ fn load_yaml_rules(
                     .collect()
             });
 
-        if let Some(ec_str) = event_class_str {
+        if let Some(names) = event_class_names {
             // OCSF-native rule
-            let event_class = OCSFEventClass::from_yaml_str(ec_str)
-                .ok_or_else(|| format!("Unknown event_class '{}' in rule '{}'", ec_str, meta.id))?;
+            if names.is_empty() {
+                return Err(format!("Rule '{}' names no event_class", meta.id).into());
+            }
+            let mut event_classes = Vec::with_capacity(names.len());
+            for ec_str in names {
+                let event_class = OCSFEventClass::from_yaml_str(ec_str).ok_or_else(|| {
+                    format!("Unknown event_class '{}' in rule '{}'", ec_str, meta.id)
+                })?;
+                if !event_classes.contains(&event_class) {
+                    event_classes.push(event_class);
+                }
+            }
             #[allow(clippy::cast_possible_truncation)]
             let limit = map
                 .get(yaml_key("limit"))
@@ -562,7 +635,7 @@ fn load_yaml_rules(
             let filters = parse_filters(map)?;
             let rule = OCSFDetectionRule {
                 meta,
-                event_class,
+                event_classes,
                 rule_filters: filters,
                 threshold,
                 limit,
@@ -991,7 +1064,7 @@ mod tests {
                 )
                 .unwrap()
             },
-            event_class: OCSFEventClass::ApiActivity,
+            event_classes: vec![OCSFEventClass::ApiActivity],
             rule_filters: vec![FieldFilter {
                 field: "status_id".into(),
                 op: FilterOp::Equals("1".into()),
@@ -1033,7 +1106,7 @@ mod tests {
                 )
                 .unwrap()
             },
-            event_class: OCSFEventClass::ApiActivity,
+            event_classes: vec![OCSFEventClass::ApiActivity],
             rule_filters: vec![FieldFilter {
                 field: "op".into(),
                 op: FilterOp::Regex(regex::Regex::new(".*Policy.*").unwrap()),
@@ -1171,6 +1244,16 @@ mod tests {
         filters: Vec<FieldFilter>,
         threshold: usize,
     ) -> OCSFDetectionRule {
+        make_ocsf_rule_over(id, vec![event_class], filters, threshold)
+    }
+
+    /// Build an OCSF rule that reads several event classes.
+    fn make_ocsf_rule_over(
+        id: &str,
+        event_classes: Vec<OCSFEventClass>,
+        filters: Vec<FieldFilter>,
+        threshold: usize,
+    ) -> OCSFDetectionRule {
         OCSFDetectionRule {
             meta: DetectionMetadata {
                 id: id.into(),
@@ -1182,7 +1265,7 @@ mod tests {
                 )
                 .unwrap()
             },
-            event_class,
+            event_classes,
             rule_filters: filters,
             threshold,
             limit: 5000,
@@ -1286,6 +1369,335 @@ mod tests {
             _end: DateTime<Utc>,
         ) -> Result<QueryResult, crate::connectors::ocsf::SecurityLakeError> {
             Ok(self.result.clone())
+        }
+    }
+
+    /// A connector that answers each event class with its own rows, counts
+    /// the scans, and can fail the scan of one class.
+    struct ByClassConnector {
+        result: QueryResult,
+        by_class: HashMap<OCSFEventClass, QueryResult>,
+        failing: Option<OCSFEventClass>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    // Test stubs return canned values synchronously; the trait is async, so the
+    // `async fn` is required by the signature, not a sign of a missing `.await`.
+    #[allow(clippy::unused_async_trait_impl)]
+    impl DataConnector for ByClassConnector {
+        async fn query(
+            &self,
+            _sql: &str,
+        ) -> Result<QueryResult, crate::connectors::base::ConnectorError> {
+            Ok(self.result.clone())
+        }
+        async fn get_schema(
+            &self,
+        ) -> Result<HashMap<String, String>, crate::connectors::base::ConnectorError> {
+            Ok(HashMap::new())
+        }
+        async fn check_health(
+            &self,
+        ) -> Result<
+            crate::connectors::base::HealthCheckResult,
+            crate::connectors::base::ConnectorError,
+        > {
+            Ok(crate::connectors::base::HealthCheckResult::new(
+                "by-class", true,
+            ))
+        }
+    }
+
+    // Test stubs return canned values synchronously; the trait is async, so the
+    // `async fn` is required by the signature, not a sign of a missing `.await`.
+    #[allow(clippy::unused_async_trait_impl)]
+    impl SecurityLakeQueries for ByClassConnector {
+        async fn query_by_event_class(
+            &self,
+            event_class: OCSFEventClass,
+            _start: DateTime<Utc>,
+            _end: DateTime<Utc>,
+            _limit: usize,
+            _filters: Option<&[ColumnFilter]>,
+        ) -> Result<QueryResult, crate::connectors::ocsf::SecurityLakeError> {
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if self.failing == Some(event_class) {
+                return Err(crate::connectors::ocsf::SecurityLakeError::QueryFailed(
+                    "scan failed".into(),
+                ));
+            }
+            Ok(self
+                .by_class
+                .get(&event_class)
+                .cloned()
+                .unwrap_or_else(QueryResult::empty))
+        }
+        async fn query_authentication_events(
+            &self,
+            _start: DateTime<Utc>,
+            _end: DateTime<Utc>,
+            _status: Option<&str>,
+            _limit: usize,
+        ) -> Result<QueryResult, crate::connectors::ocsf::SecurityLakeError> {
+            Ok(self.result.clone())
+        }
+        async fn query_api_activity(
+            &self,
+            _start: DateTime<Utc>,
+            _end: DateTime<Utc>,
+            _service: Option<&str>,
+            _operation: Option<&str>,
+            _limit: usize,
+        ) -> Result<QueryResult, crate::connectors::ocsf::SecurityLakeError> {
+            Ok(self.result.clone())
+        }
+        async fn query_network_activity(
+            &self,
+            _start: DateTime<Utc>,
+            _end: DateTime<Utc>,
+            _src_ip: Option<&str>,
+            _dst_ip: Option<&str>,
+            _dst_port: Option<u16>,
+            _limit: usize,
+        ) -> Result<QueryResult, crate::connectors::ocsf::SecurityLakeError> {
+            Ok(self.result.clone())
+        }
+        async fn query_security_findings(
+            &self,
+            _start: DateTime<Utc>,
+            _end: DateTime<Utc>,
+            _severity: Option<&str>,
+            _limit: usize,
+        ) -> Result<QueryResult, crate::connectors::ocsf::SecurityLakeError> {
+            Ok(self.result.clone())
+        }
+        async fn get_event_summary(
+            &self,
+            _start: DateTime<Utc>,
+            _end: DateTime<Utc>,
+        ) -> Result<QueryResult, crate::connectors::ocsf::SecurityLakeError> {
+            Ok(self.result.clone())
+        }
+    }
+
+    fn op_is(name: &str) -> Vec<FieldFilter> {
+        vec![FieldFilter {
+            field: "op".into(),
+            op: FilterOp::Equals(name.into()),
+        }]
+    }
+
+    /// IAM writes are filed under Account Change, reads under API Activity.
+    fn iam_lake(failing: Option<OCSFEventClass>) -> ByClassConnector {
+        let mut by_class = HashMap::new();
+        by_class.insert(
+            OCSFEventClass::ApiActivity,
+            QueryResult::from_maps(vec![
+                json_row!("op" => "GetRole", "status" => "Success"),
+                json_row!("op" => "ListRoles", "status" => "Success"),
+            ]),
+        );
+        by_class.insert(
+            OCSFEventClass::AccountChange,
+            QueryResult::from_maps(vec![
+                json_row!("op" => "CreateRole", "status" => "Success", "user" => "mallory"),
+            ]),
+        );
+        ByClassConnector {
+            result: QueryResult::empty(),
+            by_class,
+            failing,
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    /// The bug this guards against: a rule that named only API Activity
+    /// never saw an IAM write, because Security Lake files those under
+    /// Account Change. A rule that names both classes sees the rows of both.
+    #[tokio::test]
+    async fn a_rule_over_several_classes_sees_the_rows_of_each() {
+        let mut runner = DetectionRunner::new();
+        runner.register_rule(Box::new(make_ocsf_rule(
+            "one-class",
+            OCSFEventClass::ApiActivity,
+            op_is("CreateRole"),
+            1,
+        )));
+        runner.register_rule(Box::new(make_ocsf_rule_over(
+            "two-classes",
+            vec![OCSFEventClass::ApiActivity, OCSFEventClass::AccountChange],
+            op_is("CreateRole"),
+            1,
+        )));
+        runner.register_rule(Box::new(make_ocsf_rule_over(
+            "two-classes-read",
+            vec![OCSFEventClass::AccountChange, OCSFEventClass::ApiActivity],
+            op_is("GetRole"),
+            1,
+        )));
+        runner.register_rule(Box::new(make_ocsf_rule_over(
+            "two-classes-every-row",
+            vec![OCSFEventClass::ApiActivity, OCSFEventClass::AccountChange],
+            vec![],
+            1,
+        )));
+
+        let connector = iam_lake(None);
+        let results = runner.run_all(&connector, None, None, 15, None).await;
+        let by_id: HashMap<&str, &DetectionResult> =
+            results.iter().map(|r| (r.rule_id.as_str(), r)).collect();
+
+        assert_eq!(results.len(), 4);
+        assert_eq!(by_id["one-class"].match_count, 0);
+        assert!(!by_id["one-class"].triggered);
+        assert_eq!(by_id["two-classes"].match_count, 1);
+        assert!(by_id["two-classes"].triggered);
+        assert_eq!(by_id["two-classes-read"].match_count, 1);
+        assert_eq!(by_id["two-classes-every-row"].match_count, 3);
+        assert!(results.iter().all(|r| r.error.is_none()));
+
+        // Each class is scanned once, however the rules name them.
+        assert_eq!(
+            connector.calls.load(std::sync::atomic::Ordering::Relaxed),
+            2,
+            "one scan for each class, shared by every rule that reads it"
+        );
+    }
+
+    /// `run_rule` (one rule, run by itself) reads every class of the rule too.
+    #[tokio::test]
+    async fn a_rule_run_by_itself_reads_each_of_its_classes() {
+        let mut runner = DetectionRunner::new();
+        runner.register_rule(Box::new(make_ocsf_rule_over(
+            "two-classes",
+            vec![OCSFEventClass::ApiActivity, OCSFEventClass::AccountChange],
+            // A regex stays a post-query filter. The mock ignores pushed-down ones.
+            vec![FieldFilter {
+                field: "op".into(),
+                op: FilterOp::Regex(regex::Regex::new("^CreateRole$").unwrap()),
+            }],
+            1,
+        )));
+        let connector = iam_lake(None);
+        let result = runner
+            .run_rule("two-classes", &connector, None, None, 15)
+            .await;
+        assert!(result.error.is_none());
+        assert_eq!(result.match_count, 1);
+        assert!(result.triggered);
+        assert_eq!(
+            connector.calls.load(std::sync::atomic::Ordering::Relaxed),
+            2
+        );
+    }
+
+    /// A rule must not report "no matches" when one of its classes could
+    /// not be read. Rules that do not read the failed class are unaffected.
+    #[tokio::test]
+    async fn a_failed_scan_is_an_error_for_every_rule_that_reads_it() {
+        let mut runner = DetectionRunner::new();
+        runner.register_rule(Box::new(make_ocsf_rule(
+            "api-only",
+            OCSFEventClass::ApiActivity,
+            op_is("GetRole"),
+            1,
+        )));
+        runner.register_rule(Box::new(make_ocsf_rule_over(
+            "both",
+            vec![OCSFEventClass::ApiActivity, OCSFEventClass::AccountChange],
+            op_is("GetRole"),
+            1,
+        )));
+
+        let connector = iam_lake(Some(OCSFEventClass::AccountChange));
+        let results = runner.run_all(&connector, None, None, 15, None).await;
+        let by_id: HashMap<&str, &DetectionResult> =
+            results.iter().map(|r| (r.rule_id.as_str(), r)).collect();
+
+        assert!(by_id["api-only"].error.is_none());
+        assert_eq!(by_id["api-only"].match_count, 1);
+        assert!(by_id["both"].error.is_some());
+        assert!(!by_id["both"].triggered);
+
+        let alone = runner.run_rule("both", &connector, None, None, 15).await;
+        assert!(alone.error.is_some());
+    }
+
+    fn load_one(yaml: &str) -> Result<Vec<Box<dyn DetectionRule>>, String> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rule.yaml");
+        std::fs::write(&path, yaml).unwrap();
+        load_yaml_rules(&path).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn load_yaml_rule_with_several_event_classes() {
+        let rules = load_one(
+            "id: detect-x\nname: X\nseverity: high\nevent_class:\n  - account_change\n  - api_activity\n  - account_change\nfilters:\n  - field: api.operation\n    equals: CreateRole\n",
+        )
+        .unwrap();
+        assert_eq!(rules.len(), 1);
+        let DetectionQuery::Ocsf { event_classes, .. } =
+            rules[0].build_query(Utc::now(), Utc::now())
+        else {
+            panic!("Expected OCSF query");
+        };
+        // In the order written, each class once.
+        assert_eq!(
+            event_classes,
+            vec![OCSFEventClass::AccountChange, OCSFEventClass::ApiActivity]
+        );
+        // The group key does not depend on the order written.
+        assert_eq!(
+            rules[0].ocsf_group_key().unwrap().0,
+            vec![OCSFEventClass::AccountChange, OCSFEventClass::ApiActivity]
+        );
+        assert_eq!(
+            rules[0].event_class_name().as_deref(),
+            Some("Account Change, API Activity")
+        );
+    }
+
+    #[test]
+    fn load_yaml_rule_rejects_event_classes_it_cannot_read() {
+        let head = "id: detect-x\nname: X\nseverity: high\n";
+        for bad in [
+            "event_class: []\n",
+            "event_class:\n  - api_activity\n  - nonsense\n",
+            "event_class:\n  - api_activity\n  - 3001\n",
+            "event_class: 6003\n",
+            "event_class: nonsense\n",
+        ] {
+            assert!(
+                load_one(&format!("{head}{bad}")).is_err(),
+                "should not load: {bad}"
+            );
+        }
+    }
+
+    /// Every IAM rule in the shipped rules reads Account Change, where
+    /// Security Lake files IAM writes.
+    #[test]
+    fn shipped_iam_rules_read_account_change() {
+        let mut runner = DetectionRunner::new();
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rules");
+        assert!(runner.load_rules_from_directory(&dir) > 0);
+        for id in [
+            "canary-iam-trust-policy",
+            "detect-iam-role-trust-policy-modified",
+            "detect-iam-user-role-creation",
+            "detect-iam-priv-esc",
+            "detect-access-key-created",
+        ] {
+            let rule = runner
+                .get_rule(id)
+                .unwrap_or_else(|| panic!("no rule {id}"));
+            let (classes, _) = rule.ocsf_group_key().unwrap();
+            assert!(
+                classes.contains(&OCSFEventClass::AccountChange),
+                "{id} does not read Account Change"
+            );
         }
     }
 
@@ -1594,11 +2006,14 @@ filters:
         assert_eq!(rule.name(), "IAM Privilege Escalation");
         assert_eq!(rule.filters().len(), 2);
 
-        let DetectionQuery::Ocsf { event_class, limit } = rule.build_query(Utc::now(), Utc::now())
+        let DetectionQuery::Ocsf {
+            event_classes,
+            limit,
+        } = rule.build_query(Utc::now(), Utc::now())
         else {
             panic!("Expected OCSF query");
         };
-        assert_eq!(event_class, OCSFEventClass::ApiActivity);
+        assert_eq!(event_classes, vec![OCSFEventClass::ApiActivity]);
         assert_eq!(limit, 5000);
     }
 

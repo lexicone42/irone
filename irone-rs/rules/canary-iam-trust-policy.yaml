@@ -12,7 +12,9 @@ description: >
   open investigations.
 author: irone contributors
 severity: low
-event_class: api_activity
+event_class:
+  - account_change
+  - api_activity
 limit: 100
 threshold: 1
 tags:

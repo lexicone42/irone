@@ -181,9 +181,10 @@ impl std::fmt::Display for QueryTarget {
 pub enum DetectionQuery {
     /// A raw SQL query string (with `{start_time}` / `{end_time}` already substituted).
     Sql(String),
-    /// An OCSF event class query — dispatched to `SecurityLakeQueries::query_by_event_class`.
+    /// An OCSF event class query — dispatched to `SecurityLakeQueries::query_by_event_class`,
+    /// once per class, with the rows of every class evaluated together.
     Ocsf {
-        event_class: OCSFEventClass,
+        event_classes: Vec<OCSFEventClass>,
         limit: usize,
     },
 }
@@ -333,19 +334,21 @@ pub trait DetectionRule: Send + Sync {
         1
     }
 
-    /// OCSF event class name, if applicable (default: None).
-    fn event_class_name(&self) -> Option<&str> {
+    /// OCSF event class name, if applicable (default: None). A rule that
+    /// reads several classes names them all, separated by ", ".
+    fn event_class_name(&self) -> Option<String> {
         None
     }
 
-    /// OCSF group key — `(event_class, limit)` — used by
+    /// OCSF group key — `(event_classes, limit)` — used by
     /// `DetectionRunner::run_all` to coalesce duplicate scans across rules.
     ///
     /// Rules that return `Some` from this method will share a single
-    /// scan per `event_class` within a `run_all` invocation, instead of
-    /// each rule issuing its own Iceberg query. Returns `None` for SQL
-    /// and dual-target rules, which continue to execute individually.
-    fn ocsf_group_key(&self) -> Option<(OCSFEventClass, usize)> {
+    /// scan per event class within a `run_all` invocation, instead of
+    /// each rule issuing its own Iceberg query. The classes are sorted and
+    /// distinct. Returns `None` for SQL and dual-target rules, which
+    /// continue to execute individually.
+    fn ocsf_group_key(&self) -> Option<(Vec<OCSFEventClass>, usize)> {
         None
     }
 
@@ -532,10 +535,16 @@ impl DetectionRule for DualTargetDetectionRule {
 }
 
 /// An OCSF-native detection rule that queries by event class and filters in Rust.
+///
+/// A rule may read several classes. Security Lake files a `CloudTrail`
+/// event under API Activity, Account Change or Authentication by its event
+/// name, and publishes no list of which goes where, so a rule about IAM or
+/// STS names all three and matches on the operation.
 #[derive(Debug, Clone)]
 pub struct OCSFDetectionRule {
     pub meta: DetectionMetadata,
-    pub event_class: OCSFEventClass,
+    /// At least one class.
+    pub event_classes: Vec<OCSFEventClass>,
     pub rule_filters: Vec<FieldFilter>,
     pub threshold: usize,
     pub limit: usize,
@@ -551,17 +560,25 @@ impl DetectionRule for OCSFDetectionRule {
         self.threshold
     }
 
-    fn event_class_name(&self) -> Option<&str> {
-        Some(self.event_class.name())
+    fn event_class_name(&self) -> Option<String> {
+        let names: Vec<&str> = self
+            .event_classes
+            .iter()
+            .map(|class| class.name())
+            .collect();
+        Some(names.join(", "))
     }
 
-    fn ocsf_group_key(&self) -> Option<(OCSFEventClass, usize)> {
-        Some((self.event_class, self.limit))
+    fn ocsf_group_key(&self) -> Option<(Vec<OCSFEventClass>, usize)> {
+        let mut classes = self.event_classes.clone();
+        classes.sort_by_key(|class| class.class_uid());
+        classes.dedup();
+        Some((classes, self.limit))
     }
 
     fn build_query(&self, _start: DateTime<Utc>, _end: DateTime<Utc>) -> DetectionQuery {
         DetectionQuery::Ocsf {
-            event_class: self.event_class,
+            event_classes: self.event_classes.clone(),
             limit: self.limit,
         }
     }
@@ -679,7 +696,7 @@ mod tests {
     fn ocsf_detection_rule_build_query() {
         let rule = OCSFDetectionRule {
             meta: sample_metadata(),
-            event_class: OCSFEventClass::ApiActivity,
+            event_classes: vec![OCSFEventClass::ApiActivity],
             rule_filters: vec![FieldFilter {
                 field: "api.operation".into(),
                 op: FilterOp::In(vec!["AttachUserPolicy".into(), "PutRolePolicy".into()]),
@@ -688,11 +705,14 @@ mod tests {
             limit: 5000,
             group_by_fields: Vec::new(),
         };
-        let DetectionQuery::Ocsf { event_class, limit } = rule.build_query(Utc::now(), Utc::now())
+        let DetectionQuery::Ocsf {
+            event_classes,
+            limit,
+        } = rule.build_query(Utc::now(), Utc::now())
         else {
             panic!("Expected DetectionQuery::Ocsf");
         };
-        assert_eq!(event_class, OCSFEventClass::ApiActivity);
+        assert_eq!(event_classes, vec![OCSFEventClass::ApiActivity]);
         assert_eq!(limit, 5000);
         assert_eq!(rule.filters().len(), 1);
     }

@@ -32,49 +32,16 @@
       "description": "Detection severity level."
     },
     "event_class": {
-      "type": "string",
-      "enum": [
-        "file_activity",
-        "kernel_extension",
-        "kernel_activity",
-        "memory_activity",
-        "module_activity",
-        "scheduled_job_activity",
-        "process_activity",
-        "security_finding",
-        "vulnerability_finding",
-        "compliance_finding",
-        "detection_finding",
-        "incident_finding",
-        "account_change",
-        "authentication",
-        "authorize_session",
-        "entity_management",
-        "user_access_management",
-        "group_management",
-        "network_activity",
-        "http_activity",
-        "dns_activity",
-        "dhcp_activity",
-        "rdp_activity",
-        "smb_activity",
-        "ssh_activity",
-        "ftp_activity",
-        "email_activity",
-        "network_file_activity",
-        "email_file_activity",
-        "email_url_activity",
-        "ntp_activity",
-        "tunnel_activity",
-        "web_resource_access_activity",
-        "application_lifecycle",
-        "api_activity",
-        "web_resource_activity",
-        "datastore_activity",
-        "file_hosting_activity",
-        "scan_activity"
-      ],
-      "description": "OCSF event class this rule targets. Presence of this field marks the rule as an OCSF-native detection."
+      "description": "OCSF event class that the rule reads, or a list of them. A rule over several classes sees the events of each. Security Lake files IAM writes under account_change and STS and console sign-ins under authentication, so a rule about those names that class.",
+      "oneOf": [
+        {"$ref": "#/$defs/event_class"},
+        {
+          "type": "array",
+          "items": {"$ref": "#/$defs/event_class"},
+          "minItems": 1,
+          "uniqueItems": true
+        }
+      ]
     },
     "limit": {
       "type": "integer",
@@ -241,5 +208,51 @@
     {"required": ["query"]},
     {"required": ["queries"]},
     {"required": ["log_type"]}
-  ]
+  ],
+  "$defs": {
+    "event_class": {
+      "type": "string",
+      "enum": [
+        "file_activity",
+        "kernel_extension",
+        "kernel_activity",
+        "memory_activity",
+        "module_activity",
+        "scheduled_job_activity",
+        "process_activity",
+        "security_finding",
+        "vulnerability_finding",
+        "compliance_finding",
+        "detection_finding",
+        "incident_finding",
+        "account_change",
+        "authentication",
+        "authorize_session",
+        "entity_management",
+        "user_access_management",
+        "group_management",
+        "network_activity",
+        "http_activity",
+        "dns_activity",
+        "dhcp_activity",
+        "rdp_activity",
+        "smb_activity",
+        "ssh_activity",
+        "ftp_activity",
+        "email_activity",
+        "network_file_activity",
+        "email_file_activity",
+        "email_url_activity",
+        "ntp_activity",
+        "tunnel_activity",
+        "web_resource_access_activity",
+        "application_lifecycle",
+        "api_activity",
+        "web_resource_activity",
+        "datastore_activity",
+        "file_hosting_activity",
+        "scan_activity"
+      ]
+    }
+  }
 }

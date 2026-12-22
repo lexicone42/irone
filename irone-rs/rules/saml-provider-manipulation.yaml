@@ -10,7 +10,9 @@ description: >
   of persistence establishment. Threshold of 1 for immediate alerting.
 author: irone contributors
 severity: critical
-event_class: api_activity
+event_class:
+  - account_change
+  - api_activity
 limit: 5000
 threshold: 1
 tags:

@@ -5,7 +5,9 @@ description: >
   Monitors for API calls that attach or create policies on users/roles.
 author: irone contributors
 severity: high
-event_class: api_activity
+event_class:
+  - account_change
+  - api_activity
 limit: 5000
 threshold: 1
 tags:

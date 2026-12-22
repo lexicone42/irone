@@ -11,7 +11,9 @@ description: >
   excluded here and tracked by its own rule.
 author: irone contributors
 severity: high
-event_class: api_activity
+event_class:
+  - account_change
+  - api_activity
 limit: 1000
 threshold: 1
 tags:
