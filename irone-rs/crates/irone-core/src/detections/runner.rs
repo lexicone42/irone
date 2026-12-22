@@ -22,6 +22,34 @@ pub struct DetectionRunner {
     rules: HashMap<String, Box<dyn DetectionRule>>,
 }
 
+/// What a rule reports when some of its event classes could not be read
+/// (`failures` names each with its error; empty means all were read).
+///
+/// Matches found in the classes that were read still alert: a failing scan
+/// must not be a way to silence a rule. The result keeps `triggered` and
+/// carries the failure in `error`. A rule that did not trigger on part of
+/// its events can't say that nothing happened, so it reports the error.
+fn with_scan_failures(
+    result: DetectionResult,
+    rule_id: &str,
+    rule_name: &str,
+    failures: &[String],
+) -> DetectionResult {
+    if failures.is_empty() {
+        return result;
+    }
+    let failed = failures.join("; ");
+    if result.triggered {
+        let mut result = result;
+        result.error = Some(format!(
+            "triggered on the event classes that were read; not read: {failed}"
+        ));
+        result
+    } else {
+        DetectionResult::error(rule_id, rule_name, &failed)
+    }
+}
+
 /// The rows of one shared event-class scan and the milliseconds it took, or
 /// why it failed.
 type ClassScan = Result<(QueryResult, f64), String>;
@@ -113,7 +141,11 @@ impl DetectionRunner {
                         query_preview = preview,
                         "Executing SQL detection query"
                     );
-                    connector.query(sql).await.map_err(|e| e.to_string())
+                    connector
+                        .query(sql)
+                        .await
+                        .map(|rows| (rows, Vec::new()))
+                        .map_err(|e| e.to_string())
                 }
                 DetectionQuery::Ocsf {
                     event_classes,
@@ -125,6 +157,8 @@ impl DetectionRunner {
                         Some(pushdown_filters.as_slice())
                     };
                     // One query per class, and the rows of all of them together.
+                    // A class that can't be read does not hide the others.
+                    let mut failures: Vec<String> = Vec::new();
                     let mut parts = Vec::with_capacity(event_classes.len());
                     for event_class in event_classes {
                         debug!(
@@ -140,20 +174,19 @@ impl DetectionRunner {
                             .await
                         {
                             Ok(part) => parts.push(part),
-                            Err(e) => return Err(e.to_string()),
+                            Err(e) => failures.push(format!("{event_class}: {e}")),
                         }
                     }
-                    if parts.len() == 1 {
-                        Ok(parts.remove(0))
-                    } else {
-                        Ok(QueryResult::concat(parts))
+                    if parts.is_empty() {
+                        return Err(failures.join("; "));
                     }
+                    Ok((QueryResult::concat(parts), failures))
                 }
             }
         };
 
-        let qr = match tokio::time::timeout(Self::QUERY_TIMEOUT, query_future).await {
-            Ok(Ok(qr)) => qr,
+        let (qr, failures) = match tokio::time::timeout(Self::QUERY_TIMEOUT, query_future).await {
+            Ok(Ok(read)) => read,
             Ok(Err(e)) => {
                 warn!(rule_id, error = %e, "Detection query failed");
                 return DetectionResult::error(rule_id, rule.name(), &e);
@@ -172,7 +205,8 @@ impl DetectionRunner {
         let filtered = apply_filters(&qr, &post_filters);
         let eval_qr = filtered.as_ref().unwrap_or(&qr);
 
-        let mut result = rule.evaluate(eval_qr);
+        let mut result =
+            with_scan_failures(rule.evaluate(eval_qr), rule_id, rule.name(), &failures);
         result.execution_time_ms = timer.elapsed().as_secs_f64() * 1000.0;
 
         // Log verbosity scales with interest: triggered rules and errors are
@@ -414,8 +448,10 @@ impl DetectionRunner {
 
     /// Evaluate the rules that read the same event classes against the
     /// cached scans of those classes. A rule that reads several classes
-    /// sees the rows of all of them together. If any of its scans failed,
-    /// the rule reports that error.
+    /// sees the rows of all of them together. If one of its scans failed,
+    /// the rule still alerts on what the others hold, with the failure
+    /// attached, and otherwise reports the failure: see
+    /// `with_scan_failures`.
     ///
     /// Timing attribution: every rule in the group reports a total
     /// `execution_time_ms` of `scan_time_ms + rule_filter_time_ms`, so
@@ -430,23 +466,24 @@ impl DetectionRunner {
     ) -> Vec<DetectionResult> {
         let mut parts: Vec<&QueryResult> = Vec::with_capacity(event_classes.len());
         let mut scan_ms: f64 = 0.0;
-        let mut failure: Option<&str> = None;
+        let mut failures: Vec<String> = Vec::new();
         for event_class in event_classes {
             match scans.get(event_class) {
                 Some(Ok((rows, ms))) => {
                     parts.push(rows);
                     scan_ms = scan_ms.max(*ms);
                 }
-                Some(Err(err_msg)) => failure = Some(err_msg),
-                None => failure = Some("event class was not scanned"),
+                Some(Err(err_msg)) => failures.push(format!("{event_class}: {err_msg}")),
+                None => failures.push(format!("{event_class}: not scanned")),
             }
         }
-        if let Some(err_msg) = failure {
+        if parts.is_empty() {
+            let err_msg = failures.join("; ");
             return rule_ids
                 .into_iter()
                 .filter_map(|id| {
                     let rule = self.rules.get(&id)?;
-                    Some(DetectionResult::error(&id, rule.name(), err_msg))
+                    Some(DetectionResult::error(&id, rule.name(), &err_msg))
                 })
                 .collect();
         }
@@ -463,7 +500,7 @@ impl DetectionRunner {
             .filter_map(|id| {
                 let rule = self.rules.get(&id)?;
                 let filter_timer = Instant::now();
-                let mut result = if let [only] = parts.as_slice() {
+                let result = if let [only] = parts.as_slice() {
                     let filtered = apply_filters(only, rule.filters());
                     rule.evaluate(filtered.as_ref().unwrap_or(only))
                 } else {
@@ -475,6 +512,7 @@ impl DetectionRunner {
                         .collect();
                     rule.evaluate(&QueryResult::concat(passing))
                 };
+                let mut result = with_scan_failures(result, &id, rule.name(), &failures);
                 let filter_ms = filter_timer.elapsed().as_secs_f64() * 1000.0;
                 result.execution_time_ms = scan_ms + filter_ms;
 
@@ -1592,36 +1630,96 @@ mod tests {
         );
     }
 
-    /// A rule must not report "no matches" when one of its classes could
-    /// not be read. Rules that do not read the failed class are unaffected.
+    /// When one class of a rule can't be read: matches in the classes that
+    /// were read still alert, with the failure attached, and a rule with no
+    /// match there reports the failure instead of "no matches". Rules that
+    /// do not read the failed class are unaffected.
     #[tokio::test]
-    async fn a_failed_scan_is_an_error_for_every_rule_that_reads_it() {
+    async fn a_failed_scan_neither_hides_matches_nor_passes_as_quiet() {
+        let found = || {
+            vec![FieldFilter {
+                field: "op".into(),
+                op: FilterOp::Regex(regex::Regex::new("^GetRole$").unwrap()),
+            }]
+        };
+        let absent = || {
+            vec![FieldFilter {
+                field: "op".into(),
+                op: FilterOp::Regex(regex::Regex::new("^NeverSeen$").unwrap()),
+            }]
+        };
+        let both = || vec![OCSFEventClass::ApiActivity, OCSFEventClass::AccountChange];
         let mut runner = DetectionRunner::new();
         runner.register_rule(Box::new(make_ocsf_rule(
             "api-only",
             OCSFEventClass::ApiActivity,
-            op_is("GetRole"),
+            found(),
+            1,
+        )));
+        runner.register_rule(Box::new(make_ocsf_rule(
+            "failed-only",
+            OCSFEventClass::AccountChange,
+            found(),
             1,
         )));
         runner.register_rule(Box::new(make_ocsf_rule_over(
-            "both",
-            vec![OCSFEventClass::ApiActivity, OCSFEventClass::AccountChange],
-            op_is("GetRole"),
+            "both-found",
+            both(),
+            found(),
             1,
+        )));
+        runner.register_rule(Box::new(make_ocsf_rule_over(
+            "both-absent",
+            both(),
+            absent(),
+            1,
+        )));
+        // One match was read, and the threshold might have been met in the
+        // class that was not.
+        runner.register_rule(Box::new(make_ocsf_rule_over(
+            "both-under-threshold",
+            both(),
+            found(),
+            2,
         )));
 
         let connector = iam_lake(Some(OCSFEventClass::AccountChange));
         let results = runner.run_all(&connector, None, None, 15, None).await;
+        assert_eq!(results.len(), 5);
+        let mut all: Vec<DetectionResult> = results;
+        for id in [
+            "both-found",
+            "both-absent",
+            "both-under-threshold",
+            "failed-only",
+        ] {
+            let mut alone = runner.run_rule(id, &connector, None, None, 15).await;
+            alone.rule_id = format!("{id}/alone");
+            all.push(alone);
+        }
         let by_id: HashMap<&str, &DetectionResult> =
-            results.iter().map(|r| (r.rule_id.as_str(), r)).collect();
+            all.iter().map(|r| (r.rule_id.as_str(), r)).collect();
 
         assert!(by_id["api-only"].error.is_none());
         assert_eq!(by_id["api-only"].match_count, 1);
-        assert!(by_id["both"].error.is_some());
-        assert!(!by_id["both"].triggered);
 
-        let alone = runner.run_rule("both", &connector, None, None, 15).await;
-        assert!(alone.error.is_some());
+        for id in ["both-found", "both-found/alone"] {
+            assert!(by_id[id].triggered, "{id} must still alert");
+            assert_eq!(by_id[id].match_count, 1, "{id}");
+            let error = by_id[id].error.as_deref().unwrap_or_default();
+            assert!(error.contains("Account Change"), "{id}: {error}");
+        }
+        for id in [
+            "both-absent",
+            "both-absent/alone",
+            "both-under-threshold",
+            "both-under-threshold/alone",
+            "failed-only",
+            "failed-only/alone",
+        ] {
+            assert!(!by_id[id].triggered, "{id}");
+            assert!(by_id[id].error.is_some(), "{id} must not pass as quiet");
+        }
     }
 
     fn load_one(yaml: &str) -> Result<Vec<Box<dyn DetectionRule>>, String> {
