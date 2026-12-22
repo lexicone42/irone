@@ -92,6 +92,9 @@ impl DetectionRunner {
     /// Maximum time a detection query may run before being cancelled.
     const QUERY_TIMEOUT: StdDuration = StdDuration::from_secs(30);
 
+    /// What a query that ran past `QUERY_TIMEOUT` reports.
+    const TIMED_OUT: &'static str = "Query timed out after 30 seconds";
+
     /// Shared scans use a higher limit than individual per-rule scans.
     /// Per-rule scans apply pushdown filters that narrow to a tiny
     /// subset, so `limit=5000` is plenty. Shared scans have no pushdown,
@@ -100,6 +103,41 @@ impl DetectionRunner {
     /// `CloudTrail` across multiple accounts while staying well within
     /// Lambda's 1 GB memory budget.
     const SHARED_SCAN_LIMIT: usize = 100_000;
+
+    /// Read each event class of a rule, side by side, and join the rows.
+    ///
+    /// Each query has its own timeout, so a class that fails or hangs does
+    /// not hide what the others hold: its failure is returned beside the
+    /// rows that were read. `Err` means that no class could be read.
+    async fn read_event_classes<C: SecurityLakeQueries>(
+        connector: &C,
+        event_classes: &[OCSFEventClass],
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+        limit: usize,
+        filters: Option<&[ColumnFilter]>,
+    ) -> Result<(QueryResult, Vec<String>), String> {
+        let reads = futures::future::join_all(event_classes.iter().map(|event_class| {
+            tokio::time::timeout(
+                Self::QUERY_TIMEOUT,
+                connector.query_by_event_class(*event_class, start, end, limit, filters),
+            )
+        }))
+        .await;
+        let mut failures: Vec<String> = Vec::new();
+        let mut parts = Vec::with_capacity(event_classes.len());
+        for (event_class, read) in event_classes.iter().zip(reads) {
+            match read {
+                Ok(Ok(part)) => parts.push(part),
+                Ok(Err(e)) => failures.push(format!("{event_class}: {e}")),
+                Err(_) => failures.push(format!("{event_class}: {}", Self::TIMED_OUT)),
+            }
+        }
+        if parts.is_empty() {
+            return Err(failures.join("; "));
+        }
+        Ok((QueryResult::concat(parts), failures))
+    }
 
     /// Run a single detection rule.
     ///
@@ -141,11 +179,11 @@ impl DetectionRunner {
                         query_preview = preview,
                         "Executing SQL detection query"
                     );
-                    connector
-                        .query(sql)
-                        .await
-                        .map(|rows| (rows, Vec::new()))
-                        .map_err(|e| e.to_string())
+                    match tokio::time::timeout(Self::QUERY_TIMEOUT, connector.query(sql)).await {
+                        Ok(Ok(rows)) => Ok((rows, Vec::new())),
+                        Ok(Err(e)) => Err(e.to_string()),
+                        Err(_) => Err(Self::TIMED_OUT.to_string()),
+                    }
                 }
                 DetectionQuery::Ocsf {
                     event_classes,
@@ -156,48 +194,24 @@ impl DetectionRunner {
                     } else {
                         Some(pushdown_filters.as_slice())
                     };
-                    // One query per class, and the rows of all of them together.
-                    // A class that can't be read does not hide the others.
-                    let mut failures: Vec<String> = Vec::new();
-                    let mut parts = Vec::with_capacity(event_classes.len());
-                    for event_class in event_classes {
-                        debug!(
-                            rule_id,
-                            event_class = %event_class,
-                            limit,
-                            pushdown = pushdown_filters.len(),
-                            post_filter = post_filters.len(),
-                            "Executing OCSF detection query"
-                        );
-                        match connector
-                            .query_by_event_class(*event_class, start, end, *limit, cf)
-                            .await
-                        {
-                            Ok(part) => parts.push(part),
-                            Err(e) => failures.push(format!("{event_class}: {e}")),
-                        }
-                    }
-                    if parts.is_empty() {
-                        return Err(failures.join("; "));
-                    }
-                    Ok((QueryResult::concat(parts), failures))
+                    debug!(
+                        rule_id,
+                        event_classes = event_classes.len(),
+                        limit,
+                        pushdown = pushdown_filters.len(),
+                        post_filter = post_filters.len(),
+                        "Executing OCSF detection query"
+                    );
+                    Self::read_event_classes(connector, event_classes, start, end, *limit, cf).await
                 }
             }
         };
 
-        let (qr, failures) = match tokio::time::timeout(Self::QUERY_TIMEOUT, query_future).await {
-            Ok(Ok(read)) => read,
-            Ok(Err(e)) => {
+        let (qr, failures) = match query_future.await {
+            Ok(read) => read,
+            Err(e) => {
                 warn!(rule_id, error = %e, "Detection query failed");
                 return DetectionResult::error(rule_id, rule.name(), &e);
-            }
-            Err(_) => {
-                warn!(rule_id, "Detection query timed out after 30s");
-                return DetectionResult::error(
-                    rule_id,
-                    rule.name(),
-                    "Query timed out after 30 seconds",
-                );
             }
         };
 
@@ -432,7 +446,7 @@ impl DetectionRunner {
                     event_class = %event_class,
                     "shared OCSF scan timed out after 30s — erroring all rules that read it"
                 );
-                return Err("Query timed out after 30 seconds".to_string());
+                return Err(Self::TIMED_OUT.to_string());
             }
         };
 
@@ -1416,6 +1430,7 @@ mod tests {
         result: QueryResult,
         by_class: HashMap<OCSFEventClass, QueryResult>,
         failing: Option<OCSFEventClass>,
+        hanging: Option<OCSFEventClass>,
         calls: std::sync::atomic::AtomicUsize,
     }
 
@@ -1460,6 +1475,9 @@ mod tests {
         ) -> Result<QueryResult, crate::connectors::ocsf::SecurityLakeError> {
             self.calls
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if self.hanging == Some(event_class) {
+                std::future::pending::<()>().await;
+            }
             if self.failing == Some(event_class) {
                 return Err(crate::connectors::ocsf::SecurityLakeError::QueryFailed(
                     "scan failed".into(),
@@ -1546,6 +1564,7 @@ mod tests {
             result: QueryResult::empty(),
             by_class,
             failing,
+            hanging: None,
             calls: std::sync::atomic::AtomicUsize::new(0),
         }
     }
@@ -1717,6 +1736,54 @@ mod tests {
             "failed-only",
             "failed-only/alone",
         ] {
+            assert!(!by_id[id].triggered, "{id}");
+            assert!(by_id[id].error.is_some(), "{id} must not pass as quiet");
+        }
+    }
+
+    /// A class whose scan never answers is a failed class, not a failed
+    /// rule: the match in the class that was read still alerts.
+    #[tokio::test(start_paused = true)]
+    async fn a_scan_that_hangs_does_not_hide_matches_in_another_class() {
+        let op = |pattern: &str| {
+            vec![FieldFilter {
+                field: "op".into(),
+                op: FilterOp::Regex(regex::Regex::new(pattern).unwrap()),
+            }]
+        };
+        let both = || vec![OCSFEventClass::ApiActivity, OCSFEventClass::AccountChange];
+        let mut runner = DetectionRunner::new();
+        runner.register_rule(Box::new(make_ocsf_rule_over(
+            "found",
+            both(),
+            op("^GetRole$"),
+            1,
+        )));
+        runner.register_rule(Box::new(make_ocsf_rule_over(
+            "absent",
+            both(),
+            op("^Never$"),
+            1,
+        )));
+
+        let mut connector = iam_lake(None);
+        connector.hanging = Some(OCSFEventClass::AccountChange);
+
+        let mut all = runner.run_all(&connector, None, None, 15, None).await;
+        for id in ["found", "absent"] {
+            let mut alone = runner.run_rule(id, &connector, None, None, 15).await;
+            alone.rule_id = format!("{id}/alone");
+            all.push(alone);
+        }
+        let by_id: HashMap<&str, &DetectionResult> =
+            all.iter().map(|r| (r.rule_id.as_str(), r)).collect();
+
+        for id in ["found", "found/alone"] {
+            assert!(by_id[id].triggered, "{id} must still alert");
+            let error = by_id[id].error.as_deref().unwrap_or_default();
+            assert!(error.contains("timed out"), "{id}: {error}");
+        }
+        for id in ["absent", "absent/alone"] {
             assert!(!by_id[id].triggered, "{id}");
             assert!(by_id[id].error.is_some(), "{id} must not pass as quiet");
         }
