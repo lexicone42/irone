@@ -184,7 +184,7 @@ async fn list_rules(
                 references: meta.references.clone(),
                 data_sources: meta.data_sources.clone(),
                 schedule: meta.schedule.clone(),
-                event_class: r.event_class_name().map(String::from),
+                event_class: r.event_class_name(),
                 threshold: r.threshold(),
                 filter_count: r.filters().len(),
             }

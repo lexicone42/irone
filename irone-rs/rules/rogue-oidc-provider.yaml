@@ -8,7 +8,9 @@ description: >
   deployment windows is suspicious.
 author: irone contributors
 severity: critical
-event_class: api_activity
+event_class:
+  - account_change
+  - api_activity
 limit: 1000
 threshold: 1
 tags:

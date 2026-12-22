@@ -375,11 +375,17 @@ async fn create_from_detection(
         )
         .await;
 
-    if result.error.is_some() {
-        return Err(WebError::Internal(format!(
-            "detection failed: {}",
-            result.error.as_deref().unwrap_or("unknown")
-        )));
+    // A result that triggered with an error attached read only some of the
+    // rule's event classes. Its matches are real, so the investigation goes on.
+    if let Some(error) = result.error.as_deref() {
+        if !result.triggered {
+            return Err(WebError::Internal(format!("detection failed: {error}")));
+        }
+        tracing::warn!(
+            rule_id = %body.rule_id,
+            error,
+            "detection triggered on a partial read; continuing"
+        );
     }
 
     // 4. Build minimal graph from detection matches (no enrichment yet)

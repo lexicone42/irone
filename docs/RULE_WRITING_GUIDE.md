@@ -69,6 +69,37 @@ Most rules use `api_activity`, `authentication`, `account_change`, or
 `irone-rs/crates/irone-core/src/connectors/ocsf.rs`. Valid YAML values are
 `snake_case` (e.g., `dns_activity`, `security_finding`, `process_activity`).
 
+#### Which class a CloudTrail event is in
+
+Security Lake does not file every CloudTrail management event under
+`api_activity`. It chooses the class from the event name and source, and
+publishes no list. A rule that names the wrong class loads, passes its test
+cases (which do not look at the class) and then never matches. What the lake
+has shown so far:
+
+| Events | Class |
+|---|---|
+| IAM writes: `CreateRole`, `PutRolePolicy`, `UpdateAssumeRolePolicy` (AWS documents `CreateUser` here too) | `account_change` (3001) |
+| `AssumeRole`, `AssumeRoleWithWebIdentity`, `ConsoleLogin`, `CheckMfa` | `authentication` (3002) |
+| IAM reads (`Get*`, `List*`), `GetCallerIdentity`, and every other service seen | `api_activity` (6003) |
+
+`event_class` also takes a list. The rule then sees the events of every class
+in it, and each class is still scanned once for all rules:
+
+```yaml
+event_class:
+  - account_change
+  - api_activity
+```
+
+Use the list for any rule about IAM writes whose operations have not all been
+seen in the lake. Check a new operation with Athena
+(`SELECT class_uid, api.operation, count(*) ... GROUP BY 1, 2`) before relying
+on a single class.
+
+In `authentication`, the STS events (`AssumeRole` and its variants) have no
+`status`. A `status: equals: Success` filter on them never matches.
+
 ## Filter Operators
 
 Filters are evaluated against OCSF event rows using dot-path field access
